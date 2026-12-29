@@ -1,0 +1,118 @@
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable MSVC
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Download pinned model packs
+        shell: pwsh
+        run: |
+          $base = "https://raw.githubusercontent.com/dkaraush/tinytranslate/7a5531ca12c0712394664dd7dc9f94d888c9a6c5/models"
+          $packs = @(
+            @{ Name = "core.ttpack.gz";   Size = 25417297; Sha = "3c018c6c600e34404f85a8b31a82ffb93d2373e8672c84a063d5e667d8221d07" },
+            @{ Name = "en.ttpack.gz";     Size = 3379341;  Sha = "86a555b72fd433fd9e113449ac5d7ba07de886238d8c4177b2783f7f8fbda34b" },
+            @{ Name = "en_in.ttpack.gz";  Size = 7045355;  Sha = "3fa24794a4f2da8e5e7b62ca816a629f4e8b86a402beae0d3a28f9256f1761f7" },
+            @{ Name = "fa.ttpack.gz";     Size = 3387800;  Sha = "4e54fa25064250fa130e72dd50092dc7fd685c1a941d633e08ba73c29dac1806" },
+            @{ Name = "fa_out.ttpack.gz"; Size = 7398815;  Sha = "342e7459ba4874ecfcc1be6ae39996a9db6c68c2f37cde3c962f463d2a6dd28e" }
+          )
+          New-Item -ItemType Directory -Force embedded-models staging | Out-Null
+          foreach ($p in $packs) {
+            $dest = "embedded-models\$($p.Name)"
+            Invoke-WebRequest -Uri "$base/$($p.Name)" -OutFile $dest
+            $item = Get-Item $dest
+            if ($item.Length -ne $p.Size) { throw "Size mismatch for $($p.Name): $($item.Length)" }
+            $hash = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $p.Sha) { throw "SHA256 mismatch for $($p.Name): $hash" }
+            Write-Host "$($p.Name) ok $($item.Length) bytes"
+          }
+
+      - name: Reassemble chunked vendored sources
+        shell: pwsh
+        run: |
+          foreach ($name in @("kernels.rs", "model.rs")) {
+            $parts = Get-ChildItem "vendor\tinytranslate\src\$name.part*" | Sort-Object Name
+            if ($parts.Count -eq 0) { throw "Missing parts for $name" }
+            $out = [IO.File]::Create("vendor\tinytranslate\src\$name")
+            foreach ($part in $parts) {
+              $bytes = [IO.File]::ReadAllBytes($part.FullName)
+              $out.Write($bytes, 0, $bytes.Length)
+            }
+            $out.Close()
+            Write-Host "$name reassembled from $($parts.Count) parts"
+          }
+
+      - name: Run tests with embedded model
+        run: cargo test --features engine --locked
+
+      - name: Build release executable
+        run: cargo build --release --features engine --target x86_64-pc-windows-msvc
+
+      - name: Stage executable and verify embedded model size
+        shell: pwsh
+        run: |
+          Copy-Item target\x86_64-pc-windows-msvc\release\tinyasrSub.exe staging\tinyasrSub.exe
+          $exe = Get-Item staging\tinyasrSub.exe
+          Write-Host "tinyasrSub.exe $($exe.Length) bytes"
+          if ($exe.Length -lt 50000000) { throw "Exe is too small. The embedded model is missing." }
+
+      - name: Build installer with Inno Setup
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $b64 = Get-Content assets\icon.ico.b64 -Raw
+          [IO.File]::WriteAllBytes("staging\icon.ico", [Convert]::FromBase64String($b64))
+          & $iscc installer\tinyasrSub.iss
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup failed" }
+          Get-ChildItem dist
+
+      - name: Checksum
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem dist\tinyasrSub-Setup-*.exe | Select-Object -First 1
+          $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
+          "$hash  $($exe.Name)" | Out-File -Encoding ascii "dist\$($exe.Name).sha256"
+          Write-Host "$($exe.Name) $($exe.Length) bytes sha256 $hash"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tinyasrSub-installer
+          path: |
+            dist/tinyasrSub-Setup-*.exe
+            dist/*.sha256
+
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $notes = "tinyasrSub installer. English to Persian model is embedded inside the exe. The installer is unsigned, so Windows SmartScreen may warn."
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "tinyasrSub $tag" --notes $notes
+          }
+          gh release upload $tag (Get-ChildItem dist\tinyasrSub-Setup-*.exe).FullName (Get-ChildItem dist\*.sha256).FullName --clobber
