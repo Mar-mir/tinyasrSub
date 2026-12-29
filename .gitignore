@@ -13,3 +13,6 @@
 /assets/icon.rgba.b64
 /vendor/tinytranslate/src/kernels.rs
 /vendor/tinytranslate/src/model.rs
+!/embedded-models/.gitkeep
+!/staging/.gitkeep
+!/dist/.gitkeep
