@@ -1,0 +1,38 @@
+[package]
+name = "tinyasrsub"
+version = "0.1.0"
+edition = "2021"
+description = "Offline subtitle translation into Persian with tinytranslate"
+license = "MIT"
+
+[[bin]]
+name = "tinyasrSub"
+path = "src/main.rs"
+
+[features]
+default = []
+# Real translation engine. Pinned to the exact upstream commit checked in the brief.
+engine = ["dep:tinytranslate"]
+
+[dependencies]
+iced = { version = "0.14", features = ["advanced-shaping", "svg", "tokio"] }
+subtitler = { version = "2.15", default-features = false, features = ["srt", "vtt", "ass", "ssa", "microdvd", "subviewer", "ttml", "dfxp", "sbv", "lrc", "sami", "mpl2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ureq = { version = "3", features = ["rustls"] }
+rfd = "0.18"
+# Vendored pinned tinytranslate source at commit
+# 7a5531ca12c0712394664dd7dc9f94d888c9a6c5. Only the Rust source is
+# vendored. The upstream repository also holds every language pack,
+# which made a Cargo git fetch download hundreds of megabytes.
+tinytranslate = { path = "vendor/tinytranslate", optional = true }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
