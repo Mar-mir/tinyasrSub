@@ -1,0 +1,104 @@
+        st.cands.truncate(beam_size);
+
+        st.use_cnt.clear();
+        st.use_cnt.resize(st.beams.len(), 0);
+        for &(_, bi, _) in &st.cands {
+            st.use_cnt[bi] += 1;
+        }
+        for (bi, &cnt) in st.use_cnt.iter().enumerate() {
+            if cnt == 0 {
+                st.free_slots.push(st.beams[bi].kv_slot);
+            }
+        }
+
+        let cur_t = step + 1;
+        let mut old_beams: Vec<Option<BeamHyp>> = core::mem::take(&mut st.beams).into_iter().map(Some).collect();
+        let mut next_beams = Vec::with_capacity(st.cands.len());
+        for &(sc_val, bi, tid) in &st.cands {
+            st.use_cnt[bi] -= 1;
+            let mut h = if st.use_cnt[bi] == 0 {
+                match old_beams[bi].take() {
+                    Some(h) => h,
+                    None => continue,
+                }
+            } else {
+                let Some(parent) = old_beams[bi].as_ref() else { continue };
+                let dst_slot = match st.free_slots.pop() {
+                    Some(s) => s,
+                    None => {
+                        st.kv_pool.push(Some(SelfKV::new(self.cfg.dec_layers, self.cfg.dec_kv_heads, hd, cur_t)));
+                        st.kv_pool.len() - 1
+                    }
+                };
+                if !parent.finished {
+                    if let Some(mut dst_kv) = st.kv_pool[dst_slot].take() {
+                        if let Some(src_kv) = st.kv_pool.get(parent.kv_slot).and_then(|s| s.as_ref()) {
+                            dst_kv.copy_prefix_from(src_kv, cur_t);
+                        }
+                        st.kv_pool[dst_slot] = Some(dst_kv);
+                    }
+                }
+                BeamHyp {
+                    kv_slot: dst_slot,
+                    toks: parent.toks.clone(),
+                    last_tok: parent.last_tok,
+                    score: parent.score,
+                    finished: parent.finished,
+                }
+            };
+            h.score = sc_val;
+            if !h.finished {
+                if tid == EOS_ID {
+                    h.finished = true;
+                    h.last_tok = EOS_ID;
+                } else {
+                    h.toks.push(tid);
+                    h.last_tok = tid;
+                }
+            }
+            next_beams.push(h);
+        }
+        st.beams = next_beams;
+        st.step += 1;
+        prof::add(&prof::C.dec_beam_sel, tp_sel);
+        true
+    }
+
+    /// Batched Length-Normalized Beam Search from precomputed `CrossKV`, using a fixed pool of
+    /// `beam_size` reusable flat FP16 `SelfKV` slots (ZERO per-step `malloc`/`free` churn!).
+    pub fn generate_beam_from_cross(
+        &self,
+        core: &SharedCore,
+        cross: Arc<CrossKV>,
+        beam_size: usize,
+        max_new_tokens: usize,
+        length_penalty: f32,
+        ctrl_mask: u16,
+    ) -> Vec<u32> {
+        if beam_size <= 1 {
+            return self.generate_greedy_from_cross(core, cross, max_new_tokens, ctrl_mask);
+        }
+        let max_new_tokens = max_new_tokens.min(self.cfg.max_len);
+        if cross.src_len == 0 || max_new_tokens == 0 {
+            return Vec::new();
+        }
+        let mut st = self.init_beam_from_cross(cross, beam_size, max_new_tokens, length_penalty, ctrl_mask);
+        while self.beam_step(core, &mut st) {}
+        st.into_best_tokens()
+    }
+
+    /// Batched Length-Normalized Beam Search (`beam_size=2` or `4`, default `length_penalty=0.6`).
+    pub fn generate_beam(
+        &self,
+        core: &SharedCore,
+        taps: &[Vec<f32>],
+        src_len: usize,
+        beam_size: usize,
+        max_new_tokens: usize,
+        length_penalty: f32,
+        ctrl_mask: u16,
+    ) -> Vec<u32> {
+        let cross = self.precompute_cross_kv(core, taps, src_len);
+        self.generate_beam_from_cross(core, cross, beam_size, max_new_tokens, length_penalty, ctrl_mask)
+    }
+}
