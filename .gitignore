@@ -9,3 +9,7 @@
 /assets/fonts/*.ttf
 /staging
 /dist
+/assets/fonts/*.ttf.b64
+/assets/icon.rgba.b64
+/vendor/tinytranslate/src/kernels.rs
+/vendor/tinytranslate/src/model.rs
