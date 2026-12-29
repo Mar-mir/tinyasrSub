@@ -1,0 +1,1646 @@
+            accf[6] = vfmaq_f32(accf[6], vcvtq_f32_s32(acc[6]), vmulq_n_f32(s6, x));
+            accf[7] = vfmaq_f32(accf[7], vcvtq_f32_s32(acc[7]), vmulq_n_f32(s7, x));
+        }
+        for i in 0..8 {
+            vst1q_f32(out.add(i * 4), accf[i]);
+        }
+    }
+
+    // ---- Q4 / Q3: Zero-spill dotprod panel (R = 4, 2, 1; max 25 regs!) ----
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn panel4(
+        q: *const i8, sa: *const f32, rows: usize,
+        w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut r = 0;
+        macro_rules! go {
+            ($n:literal) => {{
+                dot4::<$n>(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride), stride);
+                r += $n;
+            }};
+        }
+        while r < rows {
+            match rows - r {
+                8.. => {
+                    dot4_r8(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride), stride);
+                    r += 8;
+                }
+                4..8 => go!(4),
+                2..4 => go!(2),
+                _ => go!(1),
+            }
+        }
+    }
+
+    /// Spill-free 8-row x 8-output Q4/Q3 encoder microkernel:
+    /// keeps `accf` in `[f32; 64]` on stack (updated once per 64-k group) so the hot k-loop uses
+    /// only 16 `acc` + 4 `w` + 2 `av` + 1 `mask` = 23 <= 32 NEON registers (ZERO inner-loop spills!).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot4_r8(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [0.0f32; 64];
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp = w as *const i8;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 2]; 8];
+            for _ in 0..steps {
+                let v0 = vld1q_s8(wp);
+                let vec1 = vld1q_s8(wp.add(16));
+                let l0 = vshlq_n_s8::<4>(v0);
+                let l1 = vshlq_n_s8::<4>(vec1);
+                let h0 = vandq_s8(v0, mask);
+                let h1 = vandq_s8(vec1, mask);
+                let v2 = vld1q_s8(wp.add(32));
+                let v3 = vld1q_s8(wp.add(48));
+                let l2 = vshlq_n_s8::<4>(v2);
+                let l3 = vshlq_n_s8::<4>(v3);
+                let h2 = vandq_s8(v2, mask);
+                let h3 = vandq_s8(v3, mask);
+                for r in 0..8 {
+                    let av = vld1q_s8(a.add(r * k + a_off));
+                    sdot_lane!(acc[r][0], l0, av, "0");
+                    sdot_lane!(acc[r][1], l1, av, "0");
+                    sdot_lane!(acc[r][0], h0, av, "1");
+                    sdot_lane!(acc[r][1], h1, av, "1");
+                    sdot_lane!(acc[r][0], l2, av, "2");
+                    sdot_lane!(acc[r][1], l3, av, "2");
+                    sdot_lane!(acc[r][0], h2, av, "3");
+                    sdot_lane!(acc[r][1], h3, av, "3");
+                }
+                wp = wp.add(64);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            let fp = accf.as_mut_ptr();
+            for r in 0..8 {
+                let x = *sa.add(r * ng + c) * smul;
+                let a0 = vld1q_f32(fp.add(r * 8));
+                let a1 = vld1q_f32(fp.add(r * 8 + 4));
+                vst1q_f32(fp.add(r * 8), vfmaq_f32(a0, vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x)));
+                vst1q_f32(fp.add(r * 8 + 4), vfmaq_f32(a1, vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x)));
+            }
+        }
+        let fp = accf.as_ptr();
+        for r in 0..8 {
+            vst1q_f32(out.add(r * stride), vld1q_f32(fp.add(r * 8)));
+            vst1q_f32(out.add(r * stride + 4), vld1q_f32(fp.add(r * 8 + 4)));
+        }
+    }
+
+    /// Spill-free 2-panel (16 outputs) x 4-row (`beam=4`!) Q4/Q3 microkernel with direct-write c==0/c==ng-1!
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot4_2p_r4(
+        a: *const i8, sa: *const f32,
+        w0: *const u8, w1: *const u8, sw0: *const u16, sw1: *const u16,
+        smul: f32, k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut accf = core::mem::MaybeUninit::<[f32; 64]>::uninit();
+        let fp = accf.as_mut_ptr() as *mut f32;
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp0 = w0 as *const i8;
+        let mut wp1 = w1 as *const i8;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 4]; 4];
+            for _ in 0..steps {
+                let av0 = vld1q_s8(a.add(a_off));
+                let av1 = vld1q_s8(a.add(k + a_off));
+                let av2 = vld1q_s8(a.add(2 * k + a_off));
+                let av3 = vld1q_s8(a.add(3 * k + a_off));
+                macro_rules! half_step {
+                    ($off:expr, $lo_l:literal, $hi_l:literal) => {
+                        let a0 = vld1q_s8(wp0.add($off));
+                        let a1 = vld1q_s8(wp0.add($off + 16));
+                        let b0 = vld1q_s8(wp1.add($off));
+                        let b1 = vld1q_s8(wp1.add($off + 16));
+                        let la0 = vshlq_n_s8::<4>(a0);
+                        let la1 = vshlq_n_s8::<4>(a1);
+                        let lb0 = vshlq_n_s8::<4>(b0);
+                        let lb1 = vshlq_n_s8::<4>(b1);
+                        sdot_lane!(acc[0][0], la0, av0, $lo_l); sdot_lane!(acc[0][1], la1, av0, $lo_l);
+                        sdot_lane!(acc[0][2], lb0, av0, $lo_l); sdot_lane!(acc[0][3], lb1, av0, $lo_l);
+                        sdot_lane!(acc[1][0], la0, av1, $lo_l); sdot_lane!(acc[1][1], la1, av1, $lo_l);
+                        sdot_lane!(acc[1][2], lb0, av1, $lo_l); sdot_lane!(acc[1][3], lb1, av1, $lo_l);
+                        sdot_lane!(acc[2][0], la0, av2, $lo_l); sdot_lane!(acc[2][1], la1, av2, $lo_l);
+                        sdot_lane!(acc[2][2], lb0, av2, $lo_l); sdot_lane!(acc[2][3], lb1, av2, $lo_l);
+                        sdot_lane!(acc[3][0], la0, av3, $lo_l); sdot_lane!(acc[3][1], la1, av3, $lo_l);
+                        sdot_lane!(acc[3][2], lb0, av3, $lo_l); sdot_lane!(acc[3][3], lb1, av3, $lo_l);
+
+                        let ha0 = vandq_s8(a0, mask);
+                        let ha1 = vandq_s8(a1, mask);
+                        let hb0 = vandq_s8(b0, mask);
+                        let hb1 = vandq_s8(b1, mask);
+                        sdot_lane!(acc[0][0], ha0, av0, $hi_l); sdot_lane!(acc[0][1], ha1, av0, $hi_l);
+                        sdot_lane!(acc[0][2], hb0, av0, $hi_l); sdot_lane!(acc[0][3], hb1, av0, $hi_l);
+                        sdot_lane!(acc[1][0], ha0, av1, $hi_l); sdot_lane!(acc[1][1], ha1, av1, $hi_l);
+                        sdot_lane!(acc[1][2], hb0, av1, $hi_l); sdot_lane!(acc[1][3], hb1, av1, $hi_l);
+                        sdot_lane!(acc[2][0], ha0, av2, $hi_l); sdot_lane!(acc[2][1], ha1, av2, $hi_l);
+                        sdot_lane!(acc[2][2], hb0, av2, $hi_l); sdot_lane!(acc[2][3], hb1, av2, $hi_l);
+                        sdot_lane!(acc[3][0], ha0, av3, $hi_l); sdot_lane!(acc[3][1], ha1, av3, $hi_l);
+                        sdot_lane!(acc[3][2], hb0, av3, $hi_l); sdot_lane!(acc[3][3], hb1, av3, $hi_l);
+                    };
+                }
+                half_step!(0, "0", "1");
+                half_step!(32, "2", "3");
+                wp0 = wp0.add(64);
+                wp1 = wp1.add(64);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw0.add(c * 8));
+            let (s2, s3) = load_f16x8(sw1.add(c * 8));
+            if c == 0 {
+                for r in 0..4 {
+                    let x = *sa.add(r * ng) * smul;
+                    let dst = if ng == 1 { out.add(r * stride) } else { fp.add(r * 16) };
+                    vst1q_f32(dst, vmulq_f32(vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x)));
+                    vst1q_f32(dst.add(4), vmulq_f32(vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x)));
+                    vst1q_f32(dst.add(8), vmulq_f32(vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x)));
+                    vst1q_f32(dst.add(12), vmulq_f32(vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x)));
+                }
+            } else if c + 1 == ng {
+                for r in 0..4 {
+                    let x = *sa.add(r * ng + c) * smul;
+                    let src = fp.add(r * 16);
+                    let dst = out.add(r * stride);
+                    vst1q_f32(dst, vfmaq_f32(vld1q_f32(src), vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x)));
+                    vst1q_f32(dst.add(4), vfmaq_f32(vld1q_f32(src.add(4)), vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x)));
+                    vst1q_f32(dst.add(8), vfmaq_f32(vld1q_f32(src.add(8)), vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x)));
+                    vst1q_f32(dst.add(12), vfmaq_f32(vld1q_f32(src.add(12)), vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x)));
+                }
+            } else {
+                for r in 0..4 {
+                    let x = *sa.add(r * ng + c) * smul;
+                    let row = fp.add(r * 16);
+                    vst1q_f32(row, vfmaq_f32(vld1q_f32(row), vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x)));
+                    vst1q_f32(row.add(4), vfmaq_f32(vld1q_f32(row.add(4)), vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x)));
+                    vst1q_f32(row.add(8), vfmaq_f32(vld1q_f32(row.add(8)), vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x)));
+                    vst1q_f32(row.add(12), vfmaq_f32(vld1q_f32(row.add(12)), vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x)));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot4<const R: usize>(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [[vdupq_n_f32(0.0); 2]; R];
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp = w as *const i8;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 2]; R];
+            for _ in 0..steps {
+                let av: [int8x16_t; R] = core::array::from_fn(|r| vld1q_s8(a.add(r * k + a_off)));
+                let v0 = vld1q_s8(wp);
+                let vec1 = vld1q_s8(wp.add(16));
+                let l0 = vshlq_n_s8::<4>(v0);
+                let l1 = vshlq_n_s8::<4>(vec1);
+                let h0 = vandq_s8(v0, mask);
+                let h1 = vandq_s8(vec1, mask);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], l0, av[r], "0");
+                    sdot_lane!(acc[r][1], l1, av[r], "0");
+                }
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], h0, av[r], "1");
+                    sdot_lane!(acc[r][1], h1, av[r], "1");
+                }
+                let v2 = vld1q_s8(wp.add(32));
+                let v3 = vld1q_s8(wp.add(48));
+                let l2 = vshlq_n_s8::<4>(v2);
+                let l3 = vshlq_n_s8::<4>(v3);
+                let h2 = vandq_s8(v2, mask);
+                let h3 = vandq_s8(v3, mask);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], l2, av[r], "2");
+                    sdot_lane!(acc[r][1], l3, av[r], "2");
+                }
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], h2, av[r], "3");
+                    sdot_lane!(acc[r][1], h3, av[r], "3");
+                }
+                wp = wp.add(64);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            for r in 0..R {
+                let x = *sa.add(r * ng + c) * smul;
+                accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x));
+                accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x));
+            }
+        }
+        for r in 0..R {
+            vst1q_f32(out.add(r * stride), accf[r][0]);
+            vst1q_f32(out.add(r * stride + 4), accf[r][1]);
+        }
+    }
+
+    /// 2 panels (16 outputs) x R rows (R = 1 or 2; <= 24 regs, ZERO spills!).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot4_2p<const R: usize>(
+        a: *const i8, sa: *const f32,
+        w0: *const u8, w1: *const u8, sw0: *const u16, sw1: *const u16,
+        smul: f32, k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [[vdupq_n_f32(0.0); 4]; R];
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp0 = w0 as *const i8;
+        let mut wp1 = w1 as *const i8;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 4]; R];
+            for _ in 0..steps {
+                let av: [int8x16_t; R] = core::array::from_fn(|r| vld1q_s8(a.add(r * k + a_off)));
+                let a0 = vld1q_s8(wp0);
+                let a1 = vld1q_s8(wp0.add(16));
+                let b0 = vld1q_s8(wp1);
+                let b1 = vld1q_s8(wp1.add(16));
+                let la0 = vshlq_n_s8::<4>(a0);
+                let la1 = vshlq_n_s8::<4>(a1);
+                let lb0 = vshlq_n_s8::<4>(b0);
+                let lb1 = vshlq_n_s8::<4>(b1);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], la0, av[r], "0");
+                    sdot_lane!(acc[r][1], la1, av[r], "0");
+                    sdot_lane!(acc[r][2], lb0, av[r], "0");
+                    sdot_lane!(acc[r][3], lb1, av[r], "0");
+                }
+                let ha0 = vandq_s8(a0, mask);
+                let ha1 = vandq_s8(a1, mask);
+                let hb0 = vandq_s8(b0, mask);
+                let hb1 = vandq_s8(b1, mask);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], ha0, av[r], "1");
+                    sdot_lane!(acc[r][1], ha1, av[r], "1");
+                    sdot_lane!(acc[r][2], hb0, av[r], "1");
+                    sdot_lane!(acc[r][3], hb1, av[r], "1");
+                }
+
+                let a2 = vld1q_s8(wp0.add(32));
+                let a3 = vld1q_s8(wp0.add(48));
+                let b2 = vld1q_s8(wp1.add(32));
+                let b3 = vld1q_s8(wp1.add(48));
+                let la2 = vshlq_n_s8::<4>(a2);
+                let la3 = vshlq_n_s8::<4>(a3);
+                let lb2 = vshlq_n_s8::<4>(b2);
+                let lb3 = vshlq_n_s8::<4>(b3);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], la2, av[r], "2");
+                    sdot_lane!(acc[r][1], la3, av[r], "2");
+                    sdot_lane!(acc[r][2], lb2, av[r], "2");
+                    sdot_lane!(acc[r][3], lb3, av[r], "2");
+                }
+                let ha2 = vandq_s8(a2, mask);
+                let ha3 = vandq_s8(a3, mask);
+                let hb2 = vandq_s8(b2, mask);
+                let hb3 = vandq_s8(b3, mask);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], ha2, av[r], "3");
+                    sdot_lane!(acc[r][1], ha3, av[r], "3");
+                    sdot_lane!(acc[r][2], hb2, av[r], "3");
+                    sdot_lane!(acc[r][3], hb3, av[r], "3");
+                }
+
+                wp0 = wp0.add(64);
+                wp1 = wp1.add(64);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw0.add(c * 8));
+            let (s2, s3) = load_f16x8(sw1.add(c * 8));
+            for r in 0..R {
+                let x = *sa.add(r * ng + c) * smul;
+                accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x));
+                accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x));
+                accf[r][2] = vfmaq_f32(accf[r][2], vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x));
+                accf[r][3] = vfmaq_f32(accf[r][3], vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x));
+            }
+        }
+        for r in 0..R {
+            let row = out.add(r * stride);
+            vst1q_f32(row, accf[r][0]);
+            vst1q_f32(row.add(4), accf[r][1]);
+            vst1q_f32(row.add(8), accf[r][2]);
+            vst1q_f32(row.add(12), accf[r][3]);
+        }
+    }
+
+    // ---- Q4 / Q3: ZERO-`vzip` ARMv8.6 `i8mm` (`smmla`) — 32 MACs/instr (2x `sdot`)! ----
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn panel4_i8mm_fast(
+        q: *const i8, sa: *const f32, rows: usize,
+        w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut r = 0;
+        while r + 8 <= rows {
+            mmla4_r8_fast(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride), stride);
+            r += 8;
+        }
+        while r + 4 <= rows {
+            mmla4_r4_fast(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride), stride);
+            r += 4;
+        }
+        if r + 2 <= rows {
+            mmla4_r2_fast(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride), stride);
+            r += 2;
+        }
+        if r < rows {
+            mmla4_m1_fast(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride));
+        }
+    }
+
+    /// 2 panels (16 outputs) x 1 row (`beam=1`) zero-`vzip` Q4/Q3 `smmla` GEMV!
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn mmla4_2p_m1(
+        a: *const i8, sa: *const f32,
+        w0: *const u8, w1: *const u8, sw0: *const u16, sw1: *const u16,
+        smul: f32, k: usize, ng: usize, g: usize, out: *mut f32,
+    ) {
+        let _ = k;
+        let mut accf = [vdupq_n_f32(0.0); 4];
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp0 = w0 as *const i8;
+        let mut wp1 = w1 as *const i8;
+        let mut ap = a;
+        for c in 0..ng {
+            let mut acc = [vdupq_n_s32(0); 8];
+            for _ in 0..steps {
+                let a_lo = vld1q_s8(ap);
+                let a_hi = vreinterpretq_s8_s64(vdupq_laneq_s64::<1>(vreinterpretq_s64_s8(a_lo)));
+                macro_rules! m1_pair {
+                    ($wp:expr, $off:expr, $idx:literal) => {
+                        let v = vld1q_s8($wp.add($off));
+                        smmla_op!(acc[$idx], a_lo, vshlq_n_s8::<4>(v));
+                        smmla_op!(acc[$idx], a_hi, vandq_s8(v, mask));
+                    };
+                }
+                m1_pair!(wp0, 0, 0);
+                m1_pair!(wp0, 16, 1);
+                m1_pair!(wp0, 32, 2);
+                m1_pair!(wp0, 48, 3);
+                m1_pair!(wp1, 0, 4);
+                m1_pair!(wp1, 16, 5);
+                m1_pair!(wp1, 32, 6);
+                m1_pair!(wp1, 48, 7);
+                wp0 = wp0.add(64);
+                wp1 = wp1.add(64);
+                ap = ap.add(16);
+            }
+            let x = *sa.add(c) * smul;
+            let (s0, s1) = load_f16x8(sw0.add(c * 8));
+            let (s2, s3) = load_f16x8(sw1.add(c * 8));
+            let d0 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[0]), vreinterpretq_s64_s32(acc[1])));
+            let d1 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[2]), vreinterpretq_s64_s32(acc[3])));
+            let d2 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[4]), vreinterpretq_s64_s32(acc[5])));
+            let d3 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[6]), vreinterpretq_s64_s32(acc[7])));
+            accf[0] = vfmaq_f32(accf[0], vcvtq_f32_s32(d0), vmulq_n_f32(s0, x));
+            accf[1] = vfmaq_f32(accf[1], vcvtq_f32_s32(d1), vmulq_n_f32(s1, x));
+            accf[2] = vfmaq_f32(accf[2], vcvtq_f32_s32(d2), vmulq_n_f32(s2, x));
+            accf[3] = vfmaq_f32(accf[3], vcvtq_f32_s32(d3), vmulq_n_f32(s3, x));
+        }
+        vst1q_f32(out, accf[0]);
+        vst1q_f32(out.add(4), accf[1]);
+        vst1q_f32(out.add(8), accf[2]);
+        vst1q_f32(out.add(12), accf[3]);
+    }
+
+    /// 8 rows x 8 outputs Encoder zero-`vzip` Q4/Q3 `smmla` microkernel (80% pure `smmla`!).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    unsafe fn mmla4_r8_fast(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = core::mem::MaybeUninit::<[f32; 64]>::uninit();
+        let fp = accf.as_mut_ptr() as *mut f32;
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp = w as *const i8;
+        let mut p_off = 0usize;
+        let stride_p = 2 * k;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 4]; 4];
+            for _ in 0..steps {
+                // Split lo/hi passes (re-reading L1-hot 64B wp) -> peak 22 regs, ZERO inner-loop spills, 16-way smmla!
+                let l0 = vshlq_n_s8::<4>(vld1q_s8(wp));
+                let l1 = vshlq_n_s8::<4>(vld1q_s8(wp.add(16)));
+                let l2 = vshlq_n_s8::<4>(vld1q_s8(wp.add(32)));
+                let l3 = vshlq_n_s8::<4>(vld1q_s8(wp.add(48)));
+                for p_i in 0..4 {
+                    let ap_lo = vld1q_s8(a.add(p_i * stride_p + p_off));
+                    smmla_op!(acc[p_i][0], ap_lo, l0);
+                    smmla_op!(acc[p_i][1], ap_lo, l1);
+                    smmla_op!(acc[p_i][2], ap_lo, l2);
+                    smmla_op!(acc[p_i][3], ap_lo, l3);
+                }
+                let h0 = vandq_s8(vld1q_s8(wp), mask);
+                let h1 = vandq_s8(vld1q_s8(wp.add(16)), mask);
+                let h2 = vandq_s8(vld1q_s8(wp.add(32)), mask);
+                let h3 = vandq_s8(vld1q_s8(wp.add(48)), mask);
+                for p_i in 0..4 {
+                    let ap_hi = vld1q_s8(a.add(p_i * stride_p + p_off + 16));
+                    smmla_op!(acc[p_i][0], ap_hi, h0);
+                    smmla_op!(acc[p_i][1], ap_hi, h1);
+                    smmla_op!(acc[p_i][2], ap_hi, h2);
+                    smmla_op!(acc[p_i][3], ap_hi, h3);
+                }
+                wp = wp.add(64);
+                p_off += 32;
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            for p_i in 0..4 {
+                let r_lo = p_i * 2;
+                let r_hi = r_lo + 1;
+                let c01 = vreinterpretq_s64_s32(acc[p_i][0]);
+                let c23 = vreinterpretq_s64_s32(acc[p_i][1]);
+                let c45 = vreinterpretq_s64_s32(acc[p_i][2]);
+                let c67 = vreinterpretq_s64_s32(acc[p_i][3]);
+                let x0 = *sa.add(r_lo * ng + c) * smul;
+                let x1 = *sa.add(r_hi * ng + c) * smul;
+                let v_lo0 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c01, c23)));
+                let v_lo1 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c45, c67)));
+                let v_hi0 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c01, c23)));
+                let v_hi1 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c45, c67)));
+                if c == 0 {
+                    let d0 = if ng == 1 { out.add(r_lo * stride) } else { fp.add(r_lo * 8) };
+                    let d1 = if ng == 1 { out.add(r_hi * stride) } else { fp.add(r_hi * 8) };
+                    vst1q_f32(d0, vmulq_f32(v_lo0, vmulq_n_f32(s0, x0)));
+                    vst1q_f32(d0.add(4), vmulq_f32(v_lo1, vmulq_n_f32(s1, x0)));
+                    vst1q_f32(d1, vmulq_f32(v_hi0, vmulq_n_f32(s0, x1)));
+                    vst1q_f32(d1.add(4), vmulq_f32(v_hi1, vmulq_n_f32(s1, x1)));
+                } else if c + 1 == ng {
+                    let p0 = fp.add(r_lo * 8);
+                    let p1 = fp.add(r_hi * 8);
+                    let d0 = out.add(r_lo * stride);
+                    let d1 = out.add(r_hi * stride);
+                    vst1q_f32(d0, vfmaq_f32(vld1q_f32(p0), v_lo0, vmulq_n_f32(s0, x0)));
+                    vst1q_f32(d0.add(4), vfmaq_f32(vld1q_f32(p0.add(4)), v_lo1, vmulq_n_f32(s1, x0)));
+                    vst1q_f32(d1, vfmaq_f32(vld1q_f32(p1), v_hi0, vmulq_n_f32(s0, x1)));
+                    vst1q_f32(d1.add(4), vfmaq_f32(vld1q_f32(p1.add(4)), v_hi1, vmulq_n_f32(s1, x1)));
+                } else {
+                    let p0 = fp.add(r_lo * 8);
+                    let p1 = fp.add(r_hi * 8);
+                    vst1q_f32(p0, vfmaq_f32(vld1q_f32(p0), v_lo0, vmulq_n_f32(s0, x0)));
+                    vst1q_f32(p0.add(4), vfmaq_f32(vld1q_f32(p0.add(4)), v_lo1, vmulq_n_f32(s1, x0)));
+                    vst1q_f32(p1, vfmaq_f32(vld1q_f32(p1), v_hi0, vmulq_n_f32(s0, x1)));
+                    vst1q_f32(p1.add(4), vfmaq_f32(vld1q_f32(p1.add(4)), v_hi1, vmulq_n_f32(s1, x1)));
+                }
+            }
+        }
+    }
+
+    /// Multi-panel (`n_panels` x 8 outputs) x 4 rows (`beam=4`, `g == 64`) zero-spill 8-way interleaved Q4/Q3 `smmla`!
+    /// Hoists `mask`, callee-saved regs, and pre-scaled `sa * smul` ONCE across the entire panel chunk (33x fewer calls!).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn mmla4_r4_panels_g64_fast(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, n_panels: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut sa_s = [0.0f32; 128];
+        let vsmul = vdupq_n_f32(smul);
+        let sa_tot = 4 * ng;
+        let mut si = 0usize;
+        while si + 4 <= sa_tot {
+            vst1q_f32(sa_s.as_mut_ptr().add(si), vmulq_f32(vld1q_f32(sa.add(si)), vsmul));
+            si += 4;
+        }
+        while si < sa_tot {
+            *sa_s.as_mut_ptr().add(si) = *sa.add(si) * smul;
+            si += 1;
+        }
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp = w as *const i8;
+        let mut swp = sw;
+        let sa_p = sa_s.as_ptr();
+        for p_idx in 0..n_panels {
+            let mut accf = [[vdupq_n_f32(0.0); 2]; 4];
+            let mut ap0 = a;
+            let mut ap1 = a.add(2 * k);
+            for c in 0..ng {
+                let mut acc = [[vdupq_n_s32(0); 4]; 2];
+                for _ in 0..4 {
+                    let v0 = vld1q_s8(wp);
+                    let vec1 = vld1q_s8(wp.add(16));
+                    let v2 = vld1q_s8(wp.add(32));
+                    let v3 = vld1q_s8(wp.add(48));
+                    {
+                        let ap0_lo = vld1q_s8(ap0);
+                        let ap1_lo = vld1q_s8(ap1);
+                        let w0 = vshlq_n_s8::<4>(v0);
+                        let w1 = vshlq_n_s8::<4>(vec1);
+                        smmla_op!(acc[0][0], ap0_lo, w0);
+                        smmla_op!(acc[1][0], ap1_lo, w0);
+                        smmla_op!(acc[0][1], ap0_lo, w1);
+                        smmla_op!(acc[1][1], ap1_lo, w1);
+                        let w2 = vshlq_n_s8::<4>(v2);
+                        let w3 = vshlq_n_s8::<4>(v3);
+                        smmla_op!(acc[0][2], ap0_lo, w2);
+                        smmla_op!(acc[1][2], ap1_lo, w2);
+                        smmla_op!(acc[0][3], ap0_lo, w3);
+                        smmla_op!(acc[1][3], ap1_lo, w3);
+                    }
+                    {
+                        let ap0_hi = vld1q_s8(ap0.add(16));
+                        let ap1_hi = vld1q_s8(ap1.add(16));
+                        let w0 = vandq_s8(v0, mask);
+                        let w1 = vandq_s8(vec1, mask);
+                        smmla_op!(acc[0][0], ap0_hi, w0);
+                        smmla_op!(acc[1][0], ap1_hi, w0);
+                        smmla_op!(acc[0][1], ap0_hi, w1);
+                        smmla_op!(acc[1][1], ap1_hi, w1);
+                        let w2 = vandq_s8(v2, mask);
+                        let w3 = vandq_s8(v3, mask);
+                        smmla_op!(acc[0][2], ap0_hi, w2);
+                        smmla_op!(acc[1][2], ap1_hi, w2);
+                        smmla_op!(acc[0][3], ap0_hi, w3);
+                        smmla_op!(acc[1][3], ap1_hi, w3);
+                    }
+                    wp = wp.add(64);
+                    ap0 = ap0.add(32);
+                    ap1 = ap1.add(32);
+                }
+                let (s0, s1) = load_f16x8(swp);
+                swp = swp.add(8);
+                for p_i in 0..2 {
+                    let r_lo = p_i * 2;
+                    let r_hi = r_lo + 1;
+                    let c01 = vreinterpretq_s64_s32(acc[p_i][0]);
+                    let c23 = vreinterpretq_s64_s32(acc[p_i][1]);
+                    let c45 = vreinterpretq_s64_s32(acc[p_i][2]);
+                    let c67 = vreinterpretq_s64_s32(acc[p_i][3]);
+                    let x0 = *sa_p.add(r_lo * ng + c);
+                    let x1 = *sa_p.add(r_hi * ng + c);
+                    accf[r_lo][0] = vfmaq_f32(accf[r_lo][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c01, c23))), vmulq_n_f32(s0, x0));
+                    accf[r_lo][1] = vfmaq_f32(accf[r_lo][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c45, c67))), vmulq_n_f32(s1, x0));
+                    accf[r_hi][0] = vfmaq_f32(accf[r_hi][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c01, c23))), vmulq_n_f32(s0, x1));
+                    accf[r_hi][1] = vfmaq_f32(accf[r_hi][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c45, c67))), vmulq_n_f32(s1, x1));
+                }
+            }
+            let op = out.add(p_idx * 8);
+            for r in 0..4 {
+                vst1q_f32(op.add(r * stride), accf[r][0]);
+                vst1q_f32(op.add(r * stride + 4), accf[r][1]);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn mmla4_r4_fast(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [[vdupq_n_f32(0.0); 2]; 4];
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp = w as *const i8;
+        let mut ap0 = a;
+        let mut ap1 = a.add(2 * k);
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 4]; 2];
+            for _ in 0..steps {
+                // 8-way interleaved lo then hi -> hides 4-cycle smmla latency across all 8 accs, peak 24 regs, ZERO spills!
+                let v0 = vld1q_s8(wp);
+                let vec1 = vld1q_s8(wp.add(16));
+                let v2 = vld1q_s8(wp.add(32));
+                let v3 = vld1q_s8(wp.add(48));
+                {
+                    let ap0_lo = vld1q_s8(ap0);
+                    let ap1_lo = vld1q_s8(ap1);
+                    let w0 = vshlq_n_s8::<4>(v0);
+                    let w1 = vshlq_n_s8::<4>(vec1);
+                    smmla_op!(acc[0][0], ap0_lo, w0);
+                    smmla_op!(acc[1][0], ap1_lo, w0);
+                    smmla_op!(acc[0][1], ap0_lo, w1);
+                    smmla_op!(acc[1][1], ap1_lo, w1);
+                    let w2 = vshlq_n_s8::<4>(v2);
+                    let w3 = vshlq_n_s8::<4>(v3);
+                    smmla_op!(acc[0][2], ap0_lo, w2);
+                    smmla_op!(acc[1][2], ap1_lo, w2);
+                    smmla_op!(acc[0][3], ap0_lo, w3);
+                    smmla_op!(acc[1][3], ap1_lo, w3);
+                }
+                {
+                    let ap0_hi = vld1q_s8(ap0.add(16));
+                    let ap1_hi = vld1q_s8(ap1.add(16));
+                    let w0 = vandq_s8(v0, mask);
+                    let w1 = vandq_s8(vec1, mask);
+                    smmla_op!(acc[0][0], ap0_hi, w0);
+                    smmla_op!(acc[1][0], ap1_hi, w0);
+                    smmla_op!(acc[0][1], ap0_hi, w1);
+                    smmla_op!(acc[1][1], ap1_hi, w1);
+                    let w2 = vandq_s8(v2, mask);
+                    let w3 = vandq_s8(v3, mask);
+                    smmla_op!(acc[0][2], ap0_hi, w2);
+                    smmla_op!(acc[1][2], ap1_hi, w2);
+                    smmla_op!(acc[0][3], ap0_hi, w3);
+                    smmla_op!(acc[1][3], ap1_hi, w3);
+                }
+                wp = wp.add(64);
+                ap0 = ap0.add(32);
+                ap1 = ap1.add(32);
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            for p_i in 0..2 {
+                let r_lo = p_i * 2;
+                let r_hi = r_lo + 1;
+                let c01 = vreinterpretq_s64_s32(acc[p_i][0]);
+                let c23 = vreinterpretq_s64_s32(acc[p_i][1]);
+                let c45 = vreinterpretq_s64_s32(acc[p_i][2]);
+                let c67 = vreinterpretq_s64_s32(acc[p_i][3]);
+                let x0 = *sa.add(r_lo * ng + c) * smul;
+                let x1 = *sa.add(r_hi * ng + c) * smul;
+                accf[r_lo][0] = vfmaq_f32(accf[r_lo][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c01, c23))), vmulq_n_f32(s0, x0));
+                accf[r_lo][1] = vfmaq_f32(accf[r_lo][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c45, c67))), vmulq_n_f32(s1, x0));
+                accf[r_hi][0] = vfmaq_f32(accf[r_hi][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c01, c23))), vmulq_n_f32(s0, x1));
+                accf[r_hi][1] = vfmaq_f32(accf[r_hi][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c45, c67))), vmulq_n_f32(s1, x1));
+            }
+        }
+        for r in 0..4 {
+            vst1q_f32(out.add(r * stride), accf[r][0]);
+            vst1q_f32(out.add(r * stride + 4), accf[r][1]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn mmla4_r2_fast(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [[vdupq_n_f32(0.0); 2]; 2];
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let _ = k;
+        let mut wp = w as *const i8;
+        let mut ap = a;
+        for c in 0..ng {
+            let mut acc = [vdupq_n_s32(0); 4];
+            for _ in 0..steps {
+                let ap_lo = vld1q_s8(ap);
+                let ap_hi = vld1q_s8(ap.add(16));
+                for oi in 0..4 {
+                    let v = vld1q_s8(wp.add(oi * 16));
+                    smmla_op!(acc[oi], ap_lo, vshlq_n_s8::<4>(v));
+                    smmla_op!(acc[oi], ap_hi, vandq_s8(v, mask));
+                }
+                wp = wp.add(64);
+                ap = ap.add(32);
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            let c01 = vreinterpretq_s64_s32(acc[0]);
+            let c23 = vreinterpretq_s64_s32(acc[1]);
+            let c45 = vreinterpretq_s64_s32(acc[2]);
+            let c67 = vreinterpretq_s64_s32(acc[3]);
+            let x0 = *sa.add(c) * smul;
+            let x1 = *sa.add(ng + c) * smul;
+            accf[0][0] = vfmaq_f32(accf[0][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c01, c23))), vmulq_n_f32(s0, x0));
+            accf[0][1] = vfmaq_f32(accf[0][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c45, c67))), vmulq_n_f32(s1, x0));
+            accf[1][0] = vfmaq_f32(accf[1][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c01, c23))), vmulq_n_f32(s0, x1));
+            accf[1][1] = vfmaq_f32(accf[1][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c45, c67))), vmulq_n_f32(s1, x1));
+        }
+        vst1q_f32(out, accf[0][0]);
+        vst1q_f32(out.add(4), accf[0][1]);
+        vst1q_f32(out.add(stride), accf[1][0]);
+        vst1q_f32(out.add(stride + 4), accf[1][1]);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn mmla4_m1_fast(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32,
+    ) {
+        let _ = k;
+        let mut accf0 = vdupq_n_f32(0.0);
+        let mut accf1 = vdupq_n_f32(0.0);
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp = w as *const i8;
+        let mut ap = a;
+        for c in 0..ng {
+            let mut acc = [vdupq_n_s32(0); 4];
+            for _ in 0..steps {
+                let a_lo = vld1q_s8(ap);
+                let a_hi = vreinterpretq_s8_s64(vdupq_laneq_s64::<1>(vreinterpretq_s64_s8(a_lo)));
+                for oi in 0..4 {
+                    let v = vld1q_s8(wp.add(oi * 16));
+                    smmla_op!(acc[oi], a_lo, vshlq_n_s8::<4>(v));
+                    smmla_op!(acc[oi], a_hi, vandq_s8(v, mask));
+                }
+                wp = wp.add(64);
+                ap = ap.add(16);
+            }
+            let x = *sa.add(c) * smul;
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            let d0 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[0]), vreinterpretq_s64_s32(acc[1])));
+            let d1 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[2]), vreinterpretq_s64_s32(acc[3])));
+            accf0 = vfmaq_f32(accf0, vcvtq_f32_s32(d0), vmulq_n_f32(s0, x));
+            accf1 = vfmaq_f32(accf1, vcvtq_f32_s32(d1), vmulq_n_f32(s1, x));
+        }
+        vst1q_f32(out, accf0);
+        vst1q_f32(out.add(4), accf1);
+    }
+
+    // ---- Q4 / Q3: ARMv8.6 i8mm (`smmla`) — legacy Dot4 layout fallback ----
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "i8mm,dotprod")]
+    pub unsafe fn panel4_i8mm(
+        q: *const i8, sa: *const f32, rows: usize,
+        w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut r = 0;
+        while r + 4 <= rows {
+            mmla4_r4(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride), stride);
+            r += 4;
+        }
+        if r + 2 <= rows {
+            mmla4_r2(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride), stride);
+            r += 2;
+        }
+        if r < rows {
+            dot4::<1>(q.add(r * k), sa.add(r * ng), w, sw, smul, k, ng, g, out.add(r * stride), stride);
+        }
+    }
+
+    /// 4 rows x 8 outputs via `smmla` (2 row-pairs x 4 out-pairs = 8 int32 acc + 8 f32 acc = 24 regs, ZERO spills!).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    unsafe fn mmla4_r4(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [[vdupq_n_f32(0.0); 2]; 4];
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp = w as *const i8;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            // acc[pair][out_pair]: pair 0 = (r0,r1), pair 1 = (r2,r3); out_pair 0..4 = (o0,o1)..(o6,o7)
+            let mut acc = [[vdupq_n_s32(0); 4]; 2];
+            for _ in 0..steps {
+                let a0 = vreinterpretq_s64_s8(vld1q_s8(a.add(a_off)));
+                let a1 = vreinterpretq_s64_s8(vld1q_s8(a.add(k + a_off)));
+                let a2 = vreinterpretq_s64_s8(vld1q_s8(a.add(2 * k + a_off)));
+                let a3 = vreinterpretq_s64_s8(vld1q_s8(a.add(3 * k + a_off)));
+                // First 8 k: [r0[0..8] | r1[0..8]] and [r2[0..8] | r3[0..8]]
+                let ap0_lo = vreinterpretq_s8_s64(vzip1q_s64(a0, a1));
+                let ap1_lo = vreinterpretq_s8_s64(vzip1q_s64(a2, a3));
+                let ap0_hi = vreinterpretq_s8_s64(vzip2q_s64(a0, a1));
+                let ap1_hi = vreinterpretq_s8_s64(vzip2q_s64(a2, a3));
+
+                // First 8 k of weights (wp[0..32]): transpose [o0..3: k0..3] + [o0..3: k4..7] -> [o0:k0..7 | o1:k0..7]
+                let v0 = vld1q_s8(wp);
+                let vec1 = vld1q_s8(wp.add(16));
+                let l0 = vreinterpretq_s32_s8(vshlq_n_s8::<4>(v0));
+                let h0 = vreinterpretq_s32_s8(vandq_s8(v0, mask));
+                let l1 = vreinterpretq_s32_s8(vshlq_n_s8::<4>(vec1));
+                let h1 = vreinterpretq_s32_s8(vandq_s8(vec1, mask));
+                let w01 = vreinterpretq_s8_s32(vzip1q_s32(l0, h0));
+                let w23 = vreinterpretq_s8_s32(vzip2q_s32(l0, h0));
+                let w45 = vreinterpretq_s8_s32(vzip1q_s32(l1, h1));
+                let w67 = vreinterpretq_s8_s32(vzip2q_s32(l1, h1));
+                smmla_op!(acc[0][0], ap0_lo, w01);
+                smmla_op!(acc[0][1], ap0_lo, w23);
+                smmla_op!(acc[0][2], ap0_lo, w45);
+                smmla_op!(acc[0][3], ap0_lo, w67);
+                smmla_op!(acc[1][0], ap1_lo, w01);
+                smmla_op!(acc[1][1], ap1_lo, w23);
+                smmla_op!(acc[1][2], ap1_lo, w45);
+                smmla_op!(acc[1][3], ap1_lo, w67);
+
+                // Next 8 k of weights (wp[32..64])
+                let v2 = vld1q_s8(wp.add(32));
+                let v3 = vld1q_s8(wp.add(48));
+                let l2 = vreinterpretq_s32_s8(vshlq_n_s8::<4>(v2));
+                let h2 = vreinterpretq_s32_s8(vandq_s8(v2, mask));
+                let l3 = vreinterpretq_s32_s8(vshlq_n_s8::<4>(v3));
+                let h3 = vreinterpretq_s32_s8(vandq_s8(v3, mask));
+                let w01 = vreinterpretq_s8_s32(vzip1q_s32(l2, h2));
+                let w23 = vreinterpretq_s8_s32(vzip2q_s32(l2, h2));
+                let w45 = vreinterpretq_s8_s32(vzip1q_s32(l3, h3));
+                let w67 = vreinterpretq_s8_s32(vzip2q_s32(l3, h3));
+                smmla_op!(acc[0][0], ap0_hi, w01);
+                smmla_op!(acc[0][1], ap0_hi, w23);
+                smmla_op!(acc[0][2], ap0_hi, w45);
+                smmla_op!(acc[0][3], ap0_hi, w67);
+                smmla_op!(acc[1][0], ap1_hi, w01);
+                smmla_op!(acc[1][1], ap1_hi, w23);
+                smmla_op!(acc[1][2], ap1_hi, w45);
+                smmla_op!(acc[1][3], ap1_hi, w67);
+
+                wp = wp.add(64);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            for p_i in 0..2 {
+                let r_lo = p_i * 2;
+                let r_hi = r_lo + 1;
+                let c01 = vreinterpretq_s64_s32(acc[p_i][0]);
+                let c23 = vreinterpretq_s64_s32(acc[p_i][1]);
+                let c45 = vreinterpretq_s64_s32(acc[p_i][2]);
+                let c67 = vreinterpretq_s64_s32(acc[p_i][3]);
+                let x0 = *sa.add(r_lo * ng + c) * smul;
+                let x1 = *sa.add(r_hi * ng + c) * smul;
+                accf[r_lo][0] = vfmaq_f32(accf[r_lo][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c01, c23))), vmulq_n_f32(s0, x0));
+                accf[r_lo][1] = vfmaq_f32(accf[r_lo][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c45, c67))), vmulq_n_f32(s1, x0));
+                accf[r_hi][0] = vfmaq_f32(accf[r_hi][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c01, c23))), vmulq_n_f32(s0, x1));
+                accf[r_hi][1] = vfmaq_f32(accf[r_hi][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c45, c67))), vmulq_n_f32(s1, x1));
+            }
+        }
+        for r in 0..4 {
+            vst1q_f32(out.add(r * stride), accf[r][0]);
+            vst1q_f32(out.add(r * stride + 4), accf[r][1]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    unsafe fn mmla4_r2(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16, smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [[vdupq_n_f32(0.0); 2]; 2];
+        let steps = g / 16;
+        let mask = vdupq_n_s8(0xf0u8 as i8);
+        let mut wp = w as *const i8;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [vdupq_n_s32(0); 4];
+            for _ in 0..steps {
+                let a0 = vreinterpretq_s64_s8(vld1q_s8(a.add(a_off)));
+                let a1 = vreinterpretq_s64_s8(vld1q_s8(a.add(k + a_off)));
+                let ap_lo = vreinterpretq_s8_s64(vzip1q_s64(a0, a1));
+                let ap_hi = vreinterpretq_s8_s64(vzip2q_s64(a0, a1));
+
+                let v0 = vld1q_s8(wp);
+                let vec1 = vld1q_s8(wp.add(16));
+                let l0 = vreinterpretq_s32_s8(vshlq_n_s8::<4>(v0));
+                let h0 = vreinterpretq_s32_s8(vandq_s8(v0, mask));
+                let l1 = vreinterpretq_s32_s8(vshlq_n_s8::<4>(vec1));
+                let h1 = vreinterpretq_s32_s8(vandq_s8(vec1, mask));
+                smmla_op!(acc[0], ap_lo, vreinterpretq_s8_s32(vzip1q_s32(l0, h0)));
+                smmla_op!(acc[1], ap_lo, vreinterpretq_s8_s32(vzip2q_s32(l0, h0)));
+                smmla_op!(acc[2], ap_lo, vreinterpretq_s8_s32(vzip1q_s32(l1, h1)));
+                smmla_op!(acc[3], ap_lo, vreinterpretq_s8_s32(vzip2q_s32(l1, h1)));
+
+                let v2 = vld1q_s8(wp.add(32));
+                let v3 = vld1q_s8(wp.add(48));
+                let l2 = vreinterpretq_s32_s8(vshlq_n_s8::<4>(v2));
+                let h2 = vreinterpretq_s32_s8(vandq_s8(v2, mask));
+                let l3 = vreinterpretq_s32_s8(vshlq_n_s8::<4>(v3));
+                let h3 = vreinterpretq_s32_s8(vandq_s8(v3, mask));
+                smmla_op!(acc[0], ap_hi, vreinterpretq_s8_s32(vzip1q_s32(l2, h2)));
+                smmla_op!(acc[1], ap_hi, vreinterpretq_s8_s32(vzip2q_s32(l2, h2)));
+                smmla_op!(acc[2], ap_hi, vreinterpretq_s8_s32(vzip1q_s32(l3, h3)));
+                smmla_op!(acc[3], ap_hi, vreinterpretq_s8_s32(vzip2q_s32(l3, h3)));
+
+                wp = wp.add(64);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            let c01 = vreinterpretq_s64_s32(acc[0]);
+            let c23 = vreinterpretq_s64_s32(acc[1]);
+            let c45 = vreinterpretq_s64_s32(acc[2]);
+            let c67 = vreinterpretq_s64_s32(acc[3]);
+            let x0 = *sa.add(c) * smul;
+            let x1 = *sa.add(ng + c) * smul;
+            accf[0][0] = vfmaq_f32(accf[0][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c01, c23))), vmulq_n_f32(s0, x0));
+            accf[0][1] = vfmaq_f32(accf[0][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c45, c67))), vmulq_n_f32(s1, x0));
+            accf[1][0] = vfmaq_f32(accf[1][0], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c01, c23))), vmulq_n_f32(s0, x1));
+            accf[1][1] = vfmaq_f32(accf[1][1], vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c45, c67))), vmulq_n_f32(s1, x1));
+        }
+        vst1q_f32(out, accf[0][0]);
+        vst1q_f32(out.add(4), accf[0][1]);
+        vst1q_f32(out.add(stride), accf[1][0]);
+        vst1q_f32(out.add(stride + 4), accf[1][1]);
+    }
+
+    // ---- Q2-LUT: Dual-LUT 4-panel (32 outputs) x m=1 GEMV (67% fewer shift/mask ops, ZERO spills!) ----
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot2_4p_m1(
+        a: *const i8, sa: *const f32,
+        w0: *const u8, w1: *const u8, w2: *const u8, w3: *const u8,
+        sw0: *const u16, sw1: *const u16, sw2: *const u16, sw3: *const u16,
+        lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32, k: usize, ng: usize, g: usize,
+        out: *mut f32,
+    ) {
+        let _ = k;
+        let mut accf = [vdupq_n_f32(0.0); 8];
+        let steps = g / 16;
+        let lut_lo = vld1q_s8(lut_lo_i8.as_ptr());
+        let lut_hi = vld1q_s8(lut_hi_i8.as_ptr());
+        let mask0f = vdupq_n_u8(0x0F);
+        let mut p0 = w0;
+        let mut p1 = w1;
+        let mut p2 = w2;
+        let mut p3 = w3;
+        let mut ap = a;
+        for c in 0..ng {
+            let mut acc = [vdupq_n_s32(0); 8];
+            for _ in 0..steps {
+                let av = vld1q_s8(ap);
+                macro_rules! do_one {
+                    ($wp:expr, $i0:literal, $i1:literal) => {
+                        let q0 = vld1q_u8($wp);
+                        let q1 = vld1q_u8($wp.add(16));
+                        let l0 = vandq_u8(q0, mask0f);
+                        let l1 = vandq_u8(q1, mask0f);
+                        sdot_lane!(acc[$i0], vqtbl1q_s8(lut_lo, l0), av, "0");
+                        sdot_lane!(acc[$i1], vqtbl1q_s8(lut_lo, l1), av, "0");
+                        sdot_lane!(acc[$i0], vqtbl1q_s8(lut_hi, l0), av, "1");
+                        sdot_lane!(acc[$i1], vqtbl1q_s8(lut_hi, l1), av, "1");
+                        let h0 = vshrq_n_u8::<4>(q0);
+                        let h1 = vshrq_n_u8::<4>(q1);
+                        sdot_lane!(acc[$i0], vqtbl1q_s8(lut_lo, h0), av, "2");
+                        sdot_lane!(acc[$i1], vqtbl1q_s8(lut_lo, h1), av, "2");
+                        sdot_lane!(acc[$i0], vqtbl1q_s8(lut_hi, h0), av, "3");
+                        sdot_lane!(acc[$i1], vqtbl1q_s8(lut_hi, h1), av, "3");
+                    };
+                }
+                do_one!(p0, 0, 1);
+                do_one!(p1, 2, 3);
+                do_one!(p2, 4, 5);
+                do_one!(p3, 6, 7);
+                p0 = p0.add(32);
+                p1 = p1.add(32);
+                p2 = p2.add(32);
+                p3 = p3.add(32);
+                ap = ap.add(16);
+            }
+            let x = *sa.add(c) * smul;
+            let (s0, s1) = load_f16x8(sw0.add(c * 8));
+            let (s2, s3) = load_f16x8(sw1.add(c * 8));
+            let (s4, s5) = load_f16x8(sw2.add(c * 8));
+            let (s6, s7) = load_f16x8(sw3.add(c * 8));
+            accf[0] = vfmaq_f32(accf[0], vcvtq_f32_s32(acc[0]), vmulq_n_f32(s0, x));
+            accf[1] = vfmaq_f32(accf[1], vcvtq_f32_s32(acc[1]), vmulq_n_f32(s1, x));
+            accf[2] = vfmaq_f32(accf[2], vcvtq_f32_s32(acc[2]), vmulq_n_f32(s2, x));
+            accf[3] = vfmaq_f32(accf[3], vcvtq_f32_s32(acc[3]), vmulq_n_f32(s3, x));
+            accf[4] = vfmaq_f32(accf[4], vcvtq_f32_s32(acc[4]), vmulq_n_f32(s4, x));
+            accf[5] = vfmaq_f32(accf[5], vcvtq_f32_s32(acc[5]), vmulq_n_f32(s5, x));
+            accf[6] = vfmaq_f32(accf[6], vcvtq_f32_s32(acc[6]), vmulq_n_f32(s6, x));
+            accf[7] = vfmaq_f32(accf[7], vcvtq_f32_s32(acc[7]), vmulq_n_f32(s7, x));
+        }
+        for i in 0..8 {
+            vst1q_f32(out.add(i * 4), accf[i]);
+        }
+    }
+
+    // ---- Q2-LUT: Dual-LUT Zero-spill dotprod panel (R = 8, 4, 2, 1) ----
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn panel2(
+        q: *const i8, sa: *const f32, rows: usize,
+        w: *const u8, sw: *const u16, lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut r = 0;
+        macro_rules! go {
+            ($n:literal) => {{
+                dot2::<$n>(q.add(r * k), sa.add(r * ng), w, sw, lut_lo_i8, lut_hi_i8, smul, k, ng, g, out.add(r * stride), stride);
+                r += $n;
+            }};
+        }
+        while r < rows {
+            match rows - r {
+                8.. => {
+                    dot2_r8(q.add(r * k), sa.add(r * ng), w, sw, lut_lo_i8, lut_hi_i8, smul, k, ng, g, out.add(r * stride), stride);
+                    r += 8;
+                }
+                4..8 => go!(4),
+                2..4 => go!(2),
+                _ => go!(1),
+            }
+        }
+    }
+
+    /// Spill-free Dual-LUT 8-row x 8-output Q2-LUT microkernel.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot2_r8(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16,
+        lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [0.0f32; 64];
+        let steps = g / 16;
+        let lut_lo = vld1q_s8(lut_lo_i8.as_ptr());
+        let lut_hi = vld1q_s8(lut_hi_i8.as_ptr());
+        let mask0f = vdupq_n_u8(0x0F);
+        let mut wp = w;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 2]; 8];
+            for _ in 0..steps {
+                let v0 = vld1q_u8(wp);
+                let vec1 = vld1q_u8(wp.add(16));
+                let l0 = vandq_u8(v0, mask0f);
+                let l1 = vandq_u8(vec1, mask0f);
+                let h0 = vshrq_n_u8::<4>(v0);
+                let h1 = vshrq_n_u8::<4>(vec1);
+                let w0_0 = vqtbl1q_s8(lut_lo, l0);
+                let w1_0 = vqtbl1q_s8(lut_lo, l1);
+                let w0_1 = vqtbl1q_s8(lut_hi, l0);
+                let w1_1 = vqtbl1q_s8(lut_hi, l1);
+                let w0_2 = vqtbl1q_s8(lut_lo, h0);
+                let w1_2 = vqtbl1q_s8(lut_lo, h1);
+                let w0_3 = vqtbl1q_s8(lut_hi, h0);
+                let w1_3 = vqtbl1q_s8(lut_hi, h1);
+                for r in 0..8 {
+                    let av = vld1q_s8(a.add(r * k + a_off));
+                    sdot_lane!(acc[r][0], w0_0, av, "0");
+                    sdot_lane!(acc[r][1], w1_0, av, "0");
+                    sdot_lane!(acc[r][0], w0_1, av, "1");
+                    sdot_lane!(acc[r][1], w1_1, av, "1");
+                    sdot_lane!(acc[r][0], w0_2, av, "2");
+                    sdot_lane!(acc[r][1], w1_2, av, "2");
+                    sdot_lane!(acc[r][0], w0_3, av, "3");
+                    sdot_lane!(acc[r][1], w1_3, av, "3");
+                }
+                wp = wp.add(32);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            let fp = accf.as_mut_ptr();
+            for r in 0..8 {
+                let x = *sa.add(r * ng + c) * smul;
+                let a0 = vld1q_f32(fp.add(r * 8));
+                let a1 = vld1q_f32(fp.add(r * 8 + 4));
+                vst1q_f32(fp.add(r * 8), vfmaq_f32(a0, vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x)));
+                vst1q_f32(fp.add(r * 8 + 4), vfmaq_f32(a1, vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x)));
+            }
+        }
+        let fp = accf.as_ptr();
+        for r in 0..8 {
+            vst1q_f32(out.add(r * stride), vld1q_f32(fp.add(r * 8)));
+            vst1q_f32(out.add(r * stride + 4), vld1q_f32(fp.add(r * 8 + 4)));
+        }
+    }
+
+    /// Spill-free Dual-LUT 2-panel (16 outputs) x 4-row (`beam=4` + Encoder!) Q2-LUT microkernel!
+    /// Uses 67% fewer shift/mask ops (`& 0x0F`, `>> 4` + dual `vqtbl1q_s8`), max 29 regs, direct-write c==0/ng-1!
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot2_2p_r4(
+        a: *const i8, sa: *const f32,
+        w0: *const u8, w1: *const u8, sw0: *const u16, sw1: *const u16,
+        lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut accf = core::mem::MaybeUninit::<[f32; 64]>::uninit();
+        let fp = accf.as_mut_ptr() as *mut f32;
+        let steps = g / 16;
+        let lut_lo = vld1q_s8(lut_lo_i8.as_ptr());
+        let lut_hi = vld1q_s8(lut_hi_i8.as_ptr());
+        let mask0f = vdupq_n_u8(0x0F);
+        let mut wp0 = w0;
+        let mut wp1 = w1;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 4]; 4];
+            for _ in 0..steps {
+                let av0 = vld1q_s8(a.add(a_off));
+                let av1 = vld1q_s8(a.add(k + a_off));
+                let av2 = vld1q_s8(a.add(2 * k + a_off));
+                let av3 = vld1q_s8(a.add(3 * k + a_off));
+
+                macro_rules! do_panel {
+                    ($wp:expr, $c0:literal, $c1:literal) => {
+                        let p0 = vld1q_u8($wp);
+                        let p1 = vld1q_u8($wp.add(16));
+                        let lo0 = vandq_u8(p0, mask0f);
+                        let lo1 = vandq_u8(p1, mask0f);
+
+                        let u0 = vqtbl1q_s8(lut_lo, lo0);
+                        let u1 = vqtbl1q_s8(lut_lo, lo1);
+                        sdot_lane!(acc[0][$c0], u0, av0, "0"); sdot_lane!(acc[0][$c1], u1, av0, "0");
+                        sdot_lane!(acc[1][$c0], u0, av1, "0"); sdot_lane!(acc[1][$c1], u1, av1, "0");
+                        sdot_lane!(acc[2][$c0], u0, av2, "0"); sdot_lane!(acc[2][$c1], u1, av2, "0");
+                        sdot_lane!(acc[3][$c0], u0, av3, "0"); sdot_lane!(acc[3][$c1], u1, av3, "0");
+
+                        let u0 = vqtbl1q_s8(lut_hi, lo0);
+                        let u1 = vqtbl1q_s8(lut_hi, lo1);
+                        sdot_lane!(acc[0][$c0], u0, av0, "1"); sdot_lane!(acc[0][$c1], u1, av0, "1");
+                        sdot_lane!(acc[1][$c0], u0, av1, "1"); sdot_lane!(acc[1][$c1], u1, av1, "1");
+                        sdot_lane!(acc[2][$c0], u0, av2, "1"); sdot_lane!(acc[2][$c1], u1, av2, "1");
+                        sdot_lane!(acc[3][$c0], u0, av3, "1"); sdot_lane!(acc[3][$c1], u1, av3, "1");
+
+                        let hi0 = vshrq_n_u8::<4>(p0);
+                        let hi1 = vshrq_n_u8::<4>(p1);
+
+                        let u0 = vqtbl1q_s8(lut_lo, hi0);
+                        let u1 = vqtbl1q_s8(lut_lo, hi1);
+                        sdot_lane!(acc[0][$c0], u0, av0, "2"); sdot_lane!(acc[0][$c1], u1, av0, "2");
+                        sdot_lane!(acc[1][$c0], u0, av1, "2"); sdot_lane!(acc[1][$c1], u1, av1, "2");
+                        sdot_lane!(acc[2][$c0], u0, av2, "2"); sdot_lane!(acc[2][$c1], u1, av2, "2");
+                        sdot_lane!(acc[3][$c0], u0, av3, "2"); sdot_lane!(acc[3][$c1], u1, av3, "2");
+
+                        let u0 = vqtbl1q_s8(lut_hi, hi0);
+                        let u1 = vqtbl1q_s8(lut_hi, hi1);
+                        sdot_lane!(acc[0][$c0], u0, av0, "3"); sdot_lane!(acc[0][$c1], u1, av0, "3");
+                        sdot_lane!(acc[1][$c0], u0, av1, "3"); sdot_lane!(acc[1][$c1], u1, av1, "3");
+                        sdot_lane!(acc[2][$c0], u0, av2, "3"); sdot_lane!(acc[2][$c1], u1, av2, "3");
+                        sdot_lane!(acc[3][$c0], u0, av3, "3"); sdot_lane!(acc[3][$c1], u1, av3, "3");
+                    };
+                }
+                do_panel!(wp0, 0, 1);
+                do_panel!(wp1, 2, 3);
+
+                wp0 = wp0.add(32);
+                wp1 = wp1.add(32);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw0.add(c * 8));
+            let (s2, s3) = load_f16x8(sw1.add(c * 8));
+            if c == 0 {
+                for r in 0..4 {
+                    let x = *sa.add(r * ng) * smul;
+                    let dst = if ng == 1 { out.add(r * stride) } else { fp.add(r * 16) };
+                    vst1q_f32(dst, vmulq_f32(vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x)));
+                    vst1q_f32(dst.add(4), vmulq_f32(vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x)));
+                    vst1q_f32(dst.add(8), vmulq_f32(vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x)));
+                    vst1q_f32(dst.add(12), vmulq_f32(vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x)));
+                }
+            } else if c + 1 == ng {
+                for r in 0..4 {
+                    let x = *sa.add(r * ng + c) * smul;
+                    let src = fp.add(r * 16);
+                    let dst = out.add(r * stride);
+                    vst1q_f32(dst, vfmaq_f32(vld1q_f32(src), vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x)));
+                    vst1q_f32(dst.add(4), vfmaq_f32(vld1q_f32(src.add(4)), vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x)));
+                    vst1q_f32(dst.add(8), vfmaq_f32(vld1q_f32(src.add(8)), vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x)));
+                    vst1q_f32(dst.add(12), vfmaq_f32(vld1q_f32(src.add(12)), vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x)));
+                }
+            } else {
+                for r in 0..4 {
+                    let x = *sa.add(r * ng + c) * smul;
+                    let row = fp.add(r * 16);
+                    vst1q_f32(row, vfmaq_f32(vld1q_f32(row), vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x)));
+                    vst1q_f32(row.add(4), vfmaq_f32(vld1q_f32(row.add(4)), vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x)));
+                    vst1q_f32(row.add(8), vfmaq_f32(vld1q_f32(row.add(8)), vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x)));
+                    vst1q_f32(row.add(12), vfmaq_f32(vld1q_f32(row.add(12)), vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x)));
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    #[target_feature(enable = "dotprod")]
+    unsafe fn dot2<const R: usize>(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16,
+        lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [[vdupq_n_f32(0.0); 2]; R];
+        let steps = g / 16;
+        let lut_lo = vld1q_s8(lut_lo_i8.as_ptr());
+        let lut_hi = vld1q_s8(lut_hi_i8.as_ptr());
+        let mask0f = vdupq_n_u8(0x0F);
+        let mut wp = w;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 2]; R];
+            for _ in 0..steps {
+                let av: [int8x16_t; R] = core::array::from_fn(|r| vld1q_s8(a.add(r * k + a_off)));
+                let v0 = vld1q_u8(wp);
+                let vec1 = vld1q_u8(wp.add(16));
+                let l0 = vandq_u8(v0, mask0f);
+                let l1 = vandq_u8(vec1, mask0f);
+
+                let w0 = vqtbl1q_s8(lut_lo, l0);
+                let w1 = vqtbl1q_s8(lut_lo, l1);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], w0, av[r], "0");
+                    sdot_lane!(acc[r][1], w1, av[r], "0");
+                }
+                let w0 = vqtbl1q_s8(lut_hi, l0);
+                let w1 = vqtbl1q_s8(lut_hi, l1);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], w0, av[r], "1");
+                    sdot_lane!(acc[r][1], w1, av[r], "1");
+                }
+                let h0 = vshrq_n_u8::<4>(v0);
+                let h1 = vshrq_n_u8::<4>(vec1);
+                let w0 = vqtbl1q_s8(lut_lo, h0);
+                let w1 = vqtbl1q_s8(lut_lo, h1);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], w0, av[r], "2");
+                    sdot_lane!(acc[r][1], w1, av[r], "2");
+                }
+                let w0 = vqtbl1q_s8(lut_hi, h0);
+                let w1 = vqtbl1q_s8(lut_hi, h1);
+                for r in 0..R {
+                    sdot_lane!(acc[r][0], w0, av[r], "3");
+                    sdot_lane!(acc[r][1], w1, av[r], "3");
+                }
+
+                wp = wp.add(32);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            for r in 0..R {
+                let x = *sa.add(r * ng + c) * smul;
+                accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x));
+                accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x));
+            }
+        }
+        for r in 0..R {
+            vst1q_f32(out.add(r * stride), accf[r][0]);
+            vst1q_f32(out.add(r * stride + 4), accf[r][1]);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot2_2p<const R: usize>(
+        a: *const i8, sa: *const f32,
+        w0: *const u8, w1: *const u8, sw0: *const u16, sw1: *const u16,
+        lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut accf = [[vdupq_n_f32(0.0); 4]; R];
+        let steps = g / 16;
+        let lut_lo = vld1q_s8(lut_lo_i8.as_ptr());
+        let lut_hi = vld1q_s8(lut_hi_i8.as_ptr());
+        let mask0f = vdupq_n_u8(0x0F);
+        let mut wp0 = w0;
+        let mut wp1 = w1;
+        let mut a_off = 0usize;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 4]; R];
+            for _ in 0..steps {
+                let av: [int8x16_t; R] = core::array::from_fn(|r| vld1q_s8(a.add(r * k + a_off)));
+                macro_rules! do_p {
+                    ($wp:expr, $c0:literal, $c1:literal) => {
+                        let p0 = vld1q_u8($wp);
+                        let p1 = vld1q_u8($wp.add(16));
+                        let l0 = vandq_u8(p0, mask0f);
+                        let l1 = vandq_u8(p1, mask0f);
+                        let u0 = vqtbl1q_s8(lut_lo, l0);
+                        let u1 = vqtbl1q_s8(lut_lo, l1);
+                        for r in 0..R {
+                            sdot_lane!(acc[r][$c0], u0, av[r], "0");
+                            sdot_lane!(acc[r][$c1], u1, av[r], "0");
+                        }
+                        let u0 = vqtbl1q_s8(lut_hi, l0);
+                        let u1 = vqtbl1q_s8(lut_hi, l1);
+                        for r in 0..R {
+                            sdot_lane!(acc[r][$c0], u0, av[r], "1");
+                            sdot_lane!(acc[r][$c1], u1, av[r], "1");
+                        }
+                        let h0 = vshrq_n_u8::<4>(p0);
+                        let h1 = vshrq_n_u8::<4>(p1);
+                        let u0 = vqtbl1q_s8(lut_lo, h0);
+                        let u1 = vqtbl1q_s8(lut_lo, h1);
+                        for r in 0..R {
+                            sdot_lane!(acc[r][$c0], u0, av[r], "2");
+                            sdot_lane!(acc[r][$c1], u1, av[r], "2");
+                        }
+                        let u0 = vqtbl1q_s8(lut_hi, h0);
+                        let u1 = vqtbl1q_s8(lut_hi, h1);
+                        for r in 0..R {
+                            sdot_lane!(acc[r][$c0], u0, av[r], "3");
+                            sdot_lane!(acc[r][$c1], u1, av[r], "3");
+                        }
+                    };
+                }
+                do_p!(wp0, 0, 1);
+                do_p!(wp1, 2, 3);
+
+                wp0 = wp0.add(32);
+                wp1 = wp1.add(32);
+                a_off += 16;
+            }
+            let (s0, s1) = load_f16x8(sw0.add(c * 8));
+            let (s2, s3) = load_f16x8(sw1.add(c * 8));
+            for r in 0..R {
+                let x = *sa.add(r * ng + c) * smul;
+                accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x));
+                accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x));
+                accf[r][2] = vfmaq_f32(accf[r][2], vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x));
+                accf[r][3] = vfmaq_f32(accf[r][3], vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x));
+            }
+        }
+        for r in 0..R {
+            let row = out.add(r * stride);
+            vst1q_f32(row, accf[r][0]);
+            vst1q_f32(row.add(4), accf[r][1]);
+            vst1q_f32(row.add(8), accf[r][2]);
+            vst1q_f32(row.add(12), accf[r][3]);
+        }
+    }
+
+    // ---- Q2-LUT: ZERO-`vzip` Dual-LUT ARMv8.6 `i8mm` (`smmla`) — 32 MACs/instr + 32 k/step! ----
+
+    #[allow(clippy::too_many_arguments)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn panel2_i8mm_fast(
+        q: *const i8, sa: *const f32, rows: usize,
+        w: *const u8, sw: *const u16, lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, g: usize,
+        out: *mut f32, stride: usize,
+    ) {
+        let mut r = 0;
+        while r + 8 <= rows {
+            mmla2_r8_fast(q.add(r * k), sa.add(r * ng), w, sw, lut_lo_i8, lut_hi_i8, smul, k, ng, g, out.add(r * stride), stride);
+            r += 8;
+        }
+        while r + 4 <= rows {
+            mmla2_r4_fast(q.add(r * k), sa.add(r * ng), w, sw, lut_lo_i8, lut_hi_i8, smul, k, ng, g, out.add(r * stride), stride);
+            r += 4;
+        }
+        if r + 2 <= rows {
+            mmla2_r2_fast(q.add(r * k), sa.add(r * ng), w, sw, lut_lo_i8, lut_hi_i8, smul, k, ng, g, out.add(r * stride), stride);
+            r += 2;
+        }
+        if r < rows {
+            mmla2_m1_fast(q.add(r * k), sa.add(r * ng), w, sw, lut_lo_i8, lut_hi_i8, smul, k, ng, g, out.add(r * stride));
+        }
+    }
+
+    /// 2 panels (16 outputs) x 1 row (`beam=1`) Dual-LUT zero-`vzip` Q2-LUT `smmla` GEMV!
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn mmla2_2p_m1(
+        a: *const i8, sa: *const f32,
+        w0: *const u8, w1: *const u8, sw0: *const u16, sw1: *const u16,
+        lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32,
+    ) {
+        let _ = k;
+        let mut accf = [vdupq_n_f32(0.0); 4];
+        let steps = g / 32;
+        let lut_lo = vld1q_s8(lut_lo_i8.as_ptr());
+        let lut_hi = vld1q_s8(lut_hi_i8.as_ptr());
+        let mask0f = vdupq_n_u8(0x0F);
+        let mut wp0 = w0;
+        let mut wp1 = w1;
+        let mut ap = a;
+        for c in 0..ng {
+            let mut acc = [vdupq_n_s32(0); 8];
+            for _ in 0..steps {
+                let a0 = vld1q_s8(ap);
+                let a1 = vreinterpretq_s8_s64(vdupq_laneq_s64::<1>(vreinterpretq_s64_s8(a0)));
+                let a2 = vld1q_s8(ap.add(16));
+                let a3 = vreinterpretq_s8_s64(vdupq_laneq_s64::<1>(vreinterpretq_s64_s8(a2)));
+                macro_rules! m1_q2 {
+                    ($wp:expr, $off:expr, $idx:literal) => {
+                        let v = vld1q_u8($wp.add($off));
+                        let lo = vandq_u8(v, mask0f);
+                        smmla_op!(acc[$idx], a0, vqtbl1q_s8(lut_lo, lo));
+                        smmla_op!(acc[$idx], a1, vqtbl1q_s8(lut_hi, lo));
+                        let hi = vshrq_n_u8::<4>(v);
+                        smmla_op!(acc[$idx], a2, vqtbl1q_s8(lut_lo, hi));
+                        smmla_op!(acc[$idx], a3, vqtbl1q_s8(lut_hi, hi));
+                    };
+                }
+                m1_q2!(wp0, 0, 0);
+                m1_q2!(wp0, 16, 1);
+                m1_q2!(wp0, 32, 2);
+                m1_q2!(wp0, 48, 3);
+                m1_q2!(wp1, 0, 4);
+                m1_q2!(wp1, 16, 5);
+                m1_q2!(wp1, 32, 6);
+                m1_q2!(wp1, 48, 7);
+                wp0 = wp0.add(64);
+                wp1 = wp1.add(64);
+                ap = ap.add(32);
+            }
+            let x = *sa.add(c) * smul;
+            let (s0, s1) = load_f16x8(sw0.add(c * 8));
+            let (s2, s3) = load_f16x8(sw1.add(c * 8));
+            let d0 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[0]), vreinterpretq_s64_s32(acc[1])));
+            let d1 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[2]), vreinterpretq_s64_s32(acc[3])));
+            let d2 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[4]), vreinterpretq_s64_s32(acc[5])));
+            let d3 = vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(acc[6]), vreinterpretq_s64_s32(acc[7])));
+            accf[0] = vfmaq_f32(accf[0], vcvtq_f32_s32(d0), vmulq_n_f32(s0, x));
+            accf[1] = vfmaq_f32(accf[1], vcvtq_f32_s32(d1), vmulq_n_f32(s1, x));
+            accf[2] = vfmaq_f32(accf[2], vcvtq_f32_s32(d2), vmulq_n_f32(s2, x));
+            accf[3] = vfmaq_f32(accf[3], vcvtq_f32_s32(d3), vmulq_n_f32(s3, x));
+        }
+        vst1q_f32(out, accf[0]);
+        vst1q_f32(out.add(4), accf[1]);
+        vst1q_f32(out.add(8), accf[2]);
+        vst1q_f32(out.add(12), accf[3]);
+    }
+
+    /// 8 rows x 8 outputs Encoder Dual-LUT zero-`vzip` Q2-LUT `smmla` microkernel (2,048 MACs/step, 73% pure `smmla`!).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    unsafe fn mmla2_r8_fast(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16,
+        lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, g: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut accf = core::mem::MaybeUninit::<[f32; 64]>::uninit();
+        let fp = accf.as_mut_ptr() as *mut f32;
+        let steps = g / 32;
+        let lut_lo = vld1q_s8(lut_lo_i8.as_ptr());
+        let lut_hi = vld1q_s8(lut_hi_i8.as_ptr());
+        let mask0f = vdupq_n_u8(0x0F);
+        let mut wp = w;
+        let mut p_off = 0usize;
+        let stride_p = 2 * k;
+        for c in 0..ng {
+            let mut acc = [[vdupq_n_s32(0); 4]; 4];
+            for _ in 0..steps {
+                // Split lo/hi passes (re-reading L1-hot 64B wp) -> peak 28 regs, ZERO inner-loop spills, 16-way smmla!
+                macro_rules! run_k8 {
+                    ($p_add:expr, $lut:expr, $n0:expr, $n1:expr, $n2:expr, $n3:expr) => {
+                        let w0 = vqtbl1q_s8($lut, $n0);
+                        let w1 = vqtbl1q_s8($lut, $n1);
+                        let w2 = vqtbl1q_s8($lut, $n2);
+                        let w3 = vqtbl1q_s8($lut, $n3);
+                        for p_i in 0..4 {
+                            let ap = vld1q_s8(a.add(p_i * stride_p + p_off + $p_add));
+                            smmla_op!(acc[p_i][0], ap, w0);
+                            smmla_op!(acc[p_i][1], ap, w1);
+                            smmla_op!(acc[p_i][2], ap, w2);
+                            smmla_op!(acc[p_i][3], ap, w3);
+                        }
+                    };
+                }
+                let lo0 = vandq_u8(vld1q_u8(wp), mask0f);
+                let lo1 = vandq_u8(vld1q_u8(wp.add(16)), mask0f);
+                let lo2 = vandq_u8(vld1q_u8(wp.add(32)), mask0f);
+                let lo3 = vandq_u8(vld1q_u8(wp.add(48)), mask0f);
+                run_k8!(0, lut_lo, lo0, lo1, lo2, lo3);
+                run_k8!(16, lut_hi, lo0, lo1, lo2, lo3);
+
+                let hi0 = vshrq_n_u8::<4>(vld1q_u8(wp));
+                let hi1 = vshrq_n_u8::<4>(vld1q_u8(wp.add(16)));
+                let hi2 = vshrq_n_u8::<4>(vld1q_u8(wp.add(32)));
+                let hi3 = vshrq_n_u8::<4>(vld1q_u8(wp.add(48)));
+                run_k8!(32, lut_lo, hi0, hi1, hi2, hi3);
+                run_k8!(48, lut_hi, hi0, hi1, hi2, hi3);
+
+                wp = wp.add(64);
+                p_off += 64;
+            }
+            let (s0, s1) = load_f16x8(sw.add(c * 8));
+            for p_i in 0..4 {
+                let r_lo = p_i * 2;
+                let r_hi = r_lo + 1;
+                let c01 = vreinterpretq_s64_s32(acc[p_i][0]);
+                let c23 = vreinterpretq_s64_s32(acc[p_i][1]);
+                let c45 = vreinterpretq_s64_s32(acc[p_i][2]);
+                let c67 = vreinterpretq_s64_s32(acc[p_i][3]);
+                let x0 = *sa.add(r_lo * ng + c) * smul;
+                let x1 = *sa.add(r_hi * ng + c) * smul;
+                let v_lo0 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c01, c23)));
+                let v_lo1 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip1q_s64(c45, c67)));
+                let v_hi0 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c01, c23)));
+                let v_hi1 = vcvtq_f32_s32(vreinterpretq_s32_s64(vzip2q_s64(c45, c67)));
+                if c == 0 {
+                    let d0 = if ng == 1 { out.add(r_lo * stride) } else { fp.add(r_lo * 8) };
+                    let d1 = if ng == 1 { out.add(r_hi * stride) } else { fp.add(r_hi * 8) };
+                    vst1q_f32(d0, vmulq_f32(v_lo0, vmulq_n_f32(s0, x0)));
+                    vst1q_f32(d0.add(4), vmulq_f32(v_lo1, vmulq_n_f32(s1, x0)));
+                    vst1q_f32(d1, vmulq_f32(v_hi0, vmulq_n_f32(s0, x1)));
+                    vst1q_f32(d1.add(4), vmulq_f32(v_hi1, vmulq_n_f32(s1, x1)));
+                } else if c + 1 == ng {
+                    let p0 = fp.add(r_lo * 8);
+                    let p1 = fp.add(r_hi * 8);
+                    let d0 = out.add(r_lo * stride);
+                    let d1 = out.add(r_hi * stride);
+                    vst1q_f32(d0, vfmaq_f32(vld1q_f32(p0), v_lo0, vmulq_n_f32(s0, x0)));
+                    vst1q_f32(d0.add(4), vfmaq_f32(vld1q_f32(p0.add(4)), v_lo1, vmulq_n_f32(s1, x0)));
+                    vst1q_f32(d1, vfmaq_f32(vld1q_f32(p1), v_hi0, vmulq_n_f32(s0, x1)));
+                    vst1q_f32(d1.add(4), vfmaq_f32(vld1q_f32(p1.add(4)), v_hi1, vmulq_n_f32(s1, x1)));
+                } else {
+                    let p0 = fp.add(r_lo * 8);
+                    let p1 = fp.add(r_hi * 8);
+                    vst1q_f32(p0, vfmaq_f32(vld1q_f32(p0), v_lo0, vmulq_n_f32(s0, x0)));
+                    vst1q_f32(p0.add(4), vfmaq_f32(vld1q_f32(p0.add(4)), v_lo1, vmulq_n_f32(s1, x0)));
+                    vst1q_f32(p1, vfmaq_f32(vld1q_f32(p1), v_hi0, vmulq_n_f32(s0, x1)));
+                    vst1q_f32(p1.add(4), vfmaq_f32(vld1q_f32(p1.add(4)), v_hi1, vmulq_n_f32(s1, x1)));
+                }
+            }
+        }
+    }
+
+    /// Multi-panel (`n_panels` x 8 outputs) x 4 rows (`beam=4`, `g == 64`) 8-way interleaved Q2-LUT `smmla`!
+    /// Hoists `lut_lo`/`lut_hi`/`mask0f`, callee-saved regs, and pre-scaled `sa * smul` ONCE across the entire panel chunk!
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn mmla2_r4_panels_g64_fast(
+        a: *const i8, sa: *const f32, w: *const u8, sw: *const u16,
+        lut_lo_i8: &[i8; 16], lut_hi_i8: &[i8; 16], smul: f32,
+        k: usize, ng: usize, n_panels: usize, out: *mut f32, stride: usize,
+    ) {
+        let mut sa_s = [0.0f32; 128];
+        let vsmul = vdupq_n_f32(smul);
+        let sa_tot = 4 * ng;
+        let mut si = 0usize;
+        while si + 4 <= sa_tot {
+            vst1q_f32(sa_s.as_mut_ptr().add(si), vmulq_f32(vld1q_f32(sa.add(si)), vsmul));
+            si += 4;
+        }
+        while si < sa_tot {
+            *sa_s.as_mut_ptr().add(si) = *sa.add(si) * smul;
+            si += 1;
+        }
+        let lut_lo = vld1q_s8(lut_lo_i8.as_ptr());
+        let lut_hi = vld1q_s8(lut_hi_i8.as_ptr());
+        let mask0f = vdupq_n_u8(0x0F);
+        let mut wp = w;
+        let mut swp = sw;
+        let sa_p = sa_s.as_ptr();
+        for p_idx in 0..n_panels {
+            let mut accf = [[vdupq_n_f32(0.0); 2]; 4];
+            let mut ap0 = a;
+            let mut ap1 = a.add(2 * k);
+            for c in 0..ng {
+                let mut acc = [[vdupq_n_s32(0); 4]; 2];
+                for _ in 0..2 {
+                    macro_rules! run_sub {
+                        ($a_off:expr, $lut:expr, $n0:expr, $n1:expr, $n2:expr, $n3:expr) => {
+                            let a0 = vld1q_s8(ap0.add($a_off));
+                            let a1 = vld1q_s8(ap1.add($a_off));
+                            let w0 = vqtbl1q_s8($lut, $n0);
+                            let w1 = vqtbl1q_s8($lut, $n1);
+                            smmla_op!(acc[0][0], a0, w0);
+                            smmla_op!(acc[1][0], a1, w0);
+                            smmla_op!(acc[0][1], a0, w1);
+                            smmla_op!(acc[1][1], a1, w1);
+                            let w2 = vqtbl1q_s8($lut, $n2);
+                            let w3 = vqtbl1q_s8($lut, $n3);
+                            smmla_op!(acc[0][2], a0, w2);
+                            smmla_op!(acc[1][2], a1, w2);
+                            smmla_op!(acc[0][3], a0, w3);
+                            smmla_op!(acc[1][3], a1, w3);
+                        };
+                    }
+                    let lo0 = vandq_u8(vld1q_u8(wp), mask0f);
+                    let lo1 = vandq_u8(vld1q_u8(wp.add(16)), mask0f);
+                    let lo2 = vandq_u8(vld1q_u8(wp.add(32)), mask0f);
+                    let lo3 = vandq_u8(vld1q_u8(wp.add(48)), mask0f);
+                    run_sub!(0, lut_lo, lo0, lo1, lo2, lo3);
+                    run_sub!(16, lut_hi, lo0, lo1, lo2, lo3);
+
+                    let hi0 = vshrq_n_u8::<4>(vld1q_u8(wp));
+                    let hi1 = vshrq_n_u8::<4>(vld1q_u8(wp.add(16)));
+                    let hi2 = vshrq_n_u8::<4>(vld1q_u8(wp.add(32)));
+                    let hi3 = vshrq_n_u8::<4>(vld1q_u8(wp.add(48)));
+                    run_sub!(32, lut_lo, hi0, hi1, hi2, hi3);
+                    run_sub!(48, lut_hi, hi0, hi1, hi2, hi3);
+
+                    wp = wp.add(64);
+                    ap0 = ap0.add(64);
+                    ap1 = ap1.add(64);
+                }
