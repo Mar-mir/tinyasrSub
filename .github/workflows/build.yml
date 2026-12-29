@@ -26,6 +26,7 @@ jobs:
       - name: Download pinned model packs
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           $base = "https://raw.githubusercontent.com/dkaraush/tinytranslate/7a5531ca12c0712394664dd7dc9f94d888c9a6c5/models"
           $packs = @(
             @{ Name = "core.ttpack.gz";   Size = 25417297; Sha = "3c018c6c600e34404f85a8b31a82ffb93d2373e8672c84a063d5e667d8221d07" },
@@ -34,10 +35,12 @@ jobs:
             @{ Name = "fa.ttpack.gz";     Size = 3387800;  Sha = "4e54fa25064250fa130e72dd50092dc7fd685c1a941d633e08ba73c29dac1806" },
             @{ Name = "fa_out.ttpack.gz"; Size = 7398815;  Sha = "342e7459ba4874ecfcc1be6ae39996a9db6c68c2f37cde3c962f463d2a6dd28e" }
           )
-          New-Item -ItemType Directory -Force embedded-models staging | Out-Null
+          New-Item -ItemType Directory -Force -Path embedded-models, staging | Out-Null
           foreach ($p in $packs) {
             $dest = "embedded-models\$($p.Name)"
-            Invoke-WebRequest -Uri "$base/$($p.Name)" -OutFile $dest
+            Write-Host "Downloading $($p.Name)"
+            curl.exe --fail --location --retry 5 --retry-delay 5 --output $dest "$base/$($p.Name)"
+            if ($LASTEXITCODE -ne 0) { throw "curl failed for $($p.Name) with exit code $LASTEXITCODE" }
             $item = Get-Item $dest
             if ($item.Length -ne $p.Size) { throw "Size mismatch for $($p.Name): $($item.Length)" }
             $hash = (Get-FileHash $dest -Algorithm SHA256).Hash.ToLower()
