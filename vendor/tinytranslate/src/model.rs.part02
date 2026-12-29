@@ -1,0 +1,1582 @@
+                let act_ca = ActRows::rms_norm_and_quantize(&sc.x[..bsz * dm], n2, NORM_EPS, bsz, dm, layer.ca_q.group_size());
+                layer.ca_q.gemm_shared(&[], Some(&act_ca), bsz, &mut sc.q[..bsz * dm]);
+                act_ca.release();
+            } else {
+                for b in 0..bsz {
+                    rms_norm(&sc.x[b * dm..(b + 1) * dm], n2, NORM_EPS, &mut sc.h[b * dm..(b + 1) * dm]);
+                }
+                layer.ca_q.gemm(&sc.h[..bsz * dm], bsz, &mut sc.q[..bsz * dm]);
+            }
+            prof::add(&prof::C.dec_ca_q, tp);
+
+            let tp = prof::mark();
+            if let Some(qn) = &layer.ca_q_norm {
+                for b in 0..bsz {
+                    let qb = &mut sc.q[b * dm..(b + 1) * dm];
+                    for head in 0..nh {
+                        let o = head * hd;
+                        rms_norm_inplace(&mut qb[o..o + hd], qn, NORM_EPS);
+                    }
+                }
+            }
+            let ck_layer = &cross.k[li];
+            let cv_layer = &cross.v[li];
+            let q_ref = &sc.q[..bsz * dm];
+            if bsz == 4 && hd == 64 {
+                // Batched 4-beam Cross-Attention: parallel across `nh = 10` heads, streaming each head's
+                // CrossKV ONCE for all 4 beams (4x less KV traffic + FHM 4x4 `fmlal` tiling, zero allocs!).
+                let run_ca_head4 = |head: usize, ao_all: &mut [f32]| {
+                    let h_off = head * hd;
+                    let kvh = head / c_rep;
+                    let kh_base = kvh * s_len * hd;
+                    let ck = &ck_layer[kh_base..kh_base + s_len * hd];
+                    let cv = &cv_layer[kh_base..kh_base + s_len * hd];
+                    let q0 = &q_ref[h_off..h_off + hd];
+                    let q1 = &q_ref[dm + h_off..dm + h_off + hd];
+                    let q2 = &q_ref[2 * dm + h_off..2 * dm + h_off + hd];
+                    let q3 = &q_ref[3 * dm + h_off..3 * dm + h_off + hd];
+                    let (o0, o1, o2, o3) = unsafe {
+                        let p = ao_all.as_mut_ptr();
+                        (
+                            core::slice::from_raw_parts_mut(p.add(h_off), hd),
+                            core::slice::from_raw_parts_mut(p.add(dm + h_off), hd),
+                            core::slice::from_raw_parts_mut(p.add(2 * dm + h_off), hd),
+                            core::slice::from_raw_parts_mut(p.add(3 * dm + h_off), hd),
+                        )
+                    };
+                    attn_cross_f16_batch4(q0, q1, q2, q3, ck, cv, s_len, hd, inv_sqrt_hd, o0, o1, o2, o3);
+                };
+                {
+                    let eff_ca = if s_len >= 20 { par::threads().min(nh) } else { 1 };
+                    if eff_ca > 1 {
+                        // Partition `nh` heads into `eff_ca` static chunks (biggest first: e.g. 3,3,2,2 on 4T
+                        // so 2 Prime cores take 3 heads each and 2 Perf cores take 2 heads each -> ZERO tail stall!).
+                        let base = nh / eff_ca;
+                        let rem = nh % eff_ca;
+                        let out_p = OutPtr(sc.attn_out.as_mut_ptr());
+                        par::run_capped(eff_ca, eff_ca, &|ti| {
+                            let h0 = ti * base + ti.min(rem);
+                            let h1 = h0 + base + usize::from(ti < rem);
+                            let ao = unsafe { core::slice::from_raw_parts_mut(out_p.ptr(), bsz * dm) };
+                            for head in h0..h1 {
+                                run_ca_head4(head, ao);
+                            }
+                        });
+                    } else {
+                        for head in 0..nh {
+                            run_ca_head4(head, &mut sc.attn_out[..bsz * dm]);
+                        }
+                    }
+                }
+            } else {
+                let n_ca_tasks = bsz * nh;
+                let run_ca_one = |task: usize, ao_all: &mut [f32]| {
+                    let b = task / nh;
+                    let head = task % nh;
+                    let h_off = head * hd;
+                    let qh = &q_ref[b * dm + h_off..b * dm + h_off + hd];
+                    let kvh = head / c_rep;
+                    let kh_base = kvh * s_len * hd;
+                    let ck = &ck_layer[kh_base..kh_base + s_len * hd];
+                    let cv = &cv_layer[kh_base..kh_base + s_len * hd];
+                    let mut stack_s = [0.0f32; 512];
+                    let mut heap_s: Vec<f32> = Vec::new();
+                    let scores: &mut [f32] = if s_len <= 512 {
+                        &mut stack_s[..s_len]
+                    } else {
+                        heap_s.resize(s_len, 0.0);
+                        &mut heap_s
+                    };
+                    attn_scores_f16(qh, ck, s_len, hd, inv_sqrt_hd, scores);
+                    softmax_inplace(scores);
+                    let oh = &mut ao_all[b * dm + h_off..b * dm + h_off + hd];
+                    attn_weighted_sum_f16(scores, cv, s_len, hd, oh);
+                };
+                {
+                    let eff_ca = if n_ca_tasks > 1 && s_len >= 16 {
+                        par::threads().min(n_ca_tasks)
+                    } else {
+                        1
+                    };
+                    if eff_ca > 1 {
+                        let out_p = OutPtr(sc.attn_out.as_mut_ptr());
+                        par::run_capped(n_ca_tasks, eff_ca, &|task| {
+                            let ao = unsafe { core::slice::from_raw_parts_mut(out_p.ptr(), bsz * dm) };
+                            run_ca_one(task, ao);
+                        });
+                    } else {
+                        for task in 0..n_ca_tasks {
+                            run_ca_one(task, &mut sc.attn_out[..bsz * dm]);
+                        }
+                    }
+                }
+            }
+            prof::add(&prof::C.dec_ca_attn, tp);
+            let tp = prof::mark();
+            layer.ca_o.gemm(&sc.attn_out[..bsz * dm], bsz, &mut sc.proj_out[..bsz * dm]);
+            add_inplace(&mut sc.x[..bsz * dm], &sc.proj_out[..bsz * dm]);
+            prof::add(&prof::C.dec_ca_o, tp);
+
+            // --- 3. FFN (SwiGLU) ---
+            let tp = prof::mark();
+            let act_ffn = if use_int && layer.w_up.group_size() > 0 {
+                Some(ActRows::rms_norm_and_quantize(&sc.x[..bsz * dm], n3, NORM_EPS, bsz, dm, layer.w_up.group_size()))
+            } else {
+                for b in 0..bsz {
+                    rms_norm(&sc.x[b * dm..(b + 1) * dm], n3, NORM_EPS, &mut sc.h[b * dm..(b + 1) * dm]);
+                }
+                None
+            };
+            {
+                let w_gate = &layer.w_gate;
+                let act_down = act_ffn
+                    .as_ref()
+                    .and_then(|a| gemm_swiglu_quantize_fused(w_gate, &layer.w_up, a, layer.w_down.group_size()));
+                if let Some(a_down) = act_down {
+                    if let Some(a) = act_ffn {
+                        a.release();
+                    }
+                    prof::add(&prof::C.dec_ffn_gu, tp);
+                    let tp = prof::mark();
+                    layer.w_down.gemm_shared(&[], Some(&a_down), bsz, &mut sc.proj_out[..bsz * dm]);
+                    a_down.release();
+                    add_inplace(&mut sc.x[..bsz * dm], &sc.proj_out[..bsz * dm]);
+                    prof::add(&prof::C.dec_ffn_dn, tp);
+                } else {
+                    let mut gate = pool::any(bsz * dff);
+                    let mut up = pool::any(bsz * dff);
+                    gemm_swiglu_fused(
+                        w_gate,
+                        &layer.w_up,
+                        &sc.h[..bsz * dm],
+                        act_ffn.as_ref(),
+                        bsz,
+                        &mut gate[..bsz * dff],
+                        &mut up[..bsz * dff],
+                    );
+                    if let Some(a) = act_ffn {
+                        a.release();
+                    }
+                    prof::add(&prof::C.dec_ffn_gu, tp);
+                    let tp = prof::mark();
+                    layer.w_down.gemm(&gate[..bsz * dff], bsz, &mut sc.proj_out[..bsz * dm]);
+                    pool::give(gate);
+                    pool::give(up);
+                    add_inplace(&mut sc.x[..bsz * dm], &sc.proj_out[..bsz * dm]);
+                    prof::add(&prof::C.dec_ffn_dn, tp);
+                }
+            }
+
+            // --- 4. Per-language DepthLoRA on shared decoder layers ---
+            if is_shared {
+                let tp = prof::mark();
+                self.lang_loras[li].apply(&mut sc.x, bsz, dm, &mut sc.h, &mut sc.lora_r, &mut sc.proj_out);
+                prof::add(&prof::C.dec_lora, tp);
+            }
+        }
+
+        // Final norm -> optional pre-lm_head control steering -> emb_out_proj -> sc.emb_h[..bsz * de]
+        let tp = prof::mark();
+        let last_cv = ctrl_layer_vecs.map(|cv_l| &cv_l[(self.cfg.dec_layers - 1) * dm..self.cfg.dec_layers * dm]);
+        for b in 0..bsz {
+            rms_norm(&sc.x[b * dm..(b + 1) * dm], &self.final_norm, NORM_EPS, &mut sc.h[b * dm..(b + 1) * dm]);
+            if let Some(cv_last) = last_cv {
+                add_inplace(&mut sc.h[b * dm..(b + 1) * dm], cv_last);
+            }
+        }
+        self.emb_out_proj.gemm(&sc.h[..bsz * dm], bsz, &mut sc.emb_h[..bsz * de]);
+        prof::add(&prof::C.dec_lm_proj, tp);
+    }
+
+    /// Check whether this model + batch can run the ultra-fast Persistent Lockstep Decoder Team
+    /// (ONE `par::run_team` for ALL 6 layers + `emb_out_proj` + `lm_head`, zero-RMW `TeamBarrier`,
+    /// zero `ActRows` copies, zero `attn_out` round-trips, parallel `ca_q_norm` & `DepthLoRA`!).
+    fn can_use_persistent_decoder(&self, core: &SharedCore, bsz: usize) -> bool {
+        if path() == Path::F32 || bsz == 0 || bsz > 8 || self.cfg.dec_layers == 0 {
+            return false;
+        }
+        if par::threads() > 1 && !par::can_run_team() {
+            return false;
+        }
+        let dm = self.cfg.d_model;
+        let de = self.cfg.d_emb;
+        let dff = self.cfg.d_ff;
+        let hd = dm / self.cfg.n_heads;
+        if hd > 128 || self.emb_in_proj.as_dense().is_none() || self.emb_out_proj.as_dense().is_none() {
+            return false;
+        }
+        let Some(tok_q4) = self.token_emb.as_q4() else {
+            return false;
+        };
+        if tok_q4.group == 0 || de % tok_q4.group != 0 {
+            return false;
+        }
+        for li in 0..self.cfg.dec_layers {
+            let layer = if li < self.cfg.shared_dec {
+                &core.dec_layers[li]
+            } else {
+                &self.priv_layers[li - self.cfg.shared_dec]
+            };
+            let g_sa = layer.sa_q.group_size();
+            let g_sao = layer.sa_o.group_size();
+            let g_caq = layer.ca_q.group_size();
+            let g_cao = layer.ca_o.group_size();
+            let w_gate = &layer.w_gate;
+            let g_ffn = w_gate.group_size();
+            let g_dn = layer.w_down.group_size();
+            let ffn_pair_ok = matches!(
+                (w_gate, &layer.w_up),
+                (LinearMat::Q2Lut(_), LinearMat::Q2Lut(_)) | (LinearMat::Q4(_), LinearMat::Q4(_))
+            );
+            if !layer.sa_q.is_quant_fast()
+                || !layer.sa_k.is_quant_fast()
+                || !layer.sa_v.is_quant_fast()
+                || !layer.sa_o.is_quant_fast()
+                || !layer.ca_q.is_quant_fast()
+                || !layer.ca_o.is_quant_fast()
+                || !layer.w_down.is_quant_fast()
+                || !ffn_pair_ok
+                || g_sa == 0
+                || layer.sa_k.group_size() != g_sa
+                || layer.sa_v.group_size() != g_sa
+                || g_sao == 0
+                || hd % g_sao != 0
+                || g_caq == 0
+                || g_cao == 0
+                || hd % g_cao != 0
+                || g_ffn == 0
+                || layer.w_up.group_size() != g_ffn
+                || g_dn == 0
+                || g_dn > 64
+                || g_dn % 16 != 0
+                || dff % g_dn != 0
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Persistent Lockstep Decoder Team: executes embedding projection + ALL `dec_layers` +
+    /// `final_norm` + `emb_out_proj` + fused 24-chunk `lm_head` (`TopK` or `Argmax`) inside
+    /// ONE SINGLE `par::run_team` using sub-microsecond zero-RMW `TeamBarrier` syncs!
+    fn decode_step_persistent(
+        &self,
+        core: &SharedCore,
+        cross: &CrossKV,
+        ctrl_vec: Option<&[f32]>,
+        ctrl_layer_vecs: Option<&[f32]>,
+        step: usize,
+        cur_toks: &[u32],
+        self_kvs: &mut [&mut SelfKV],
+        sc: &mut DecodeScratch,
+        k_top: usize,
+        stats_out: Option<&mut [LmChunkStat]>,
+        bests_out: Option<&mut [(f32, u32)]>,
+    ) {
+        let bsz = cur_toks.len();
+        debug_assert!(bsz >= 1 && bsz <= 8 && bsz <= sc.max_b);
+        let dm = self.cfg.d_model;
+        let de = self.cfg.d_emb;
+        let dff = self.cfg.d_ff;
+        let nh = self.cfg.n_heads;
+        let nkv = self.cfg.dec_kv_heads;
+        let ckv = self.cfg.cross_kv_heads;
+        let hd = dm / nh;
+        let n_rep = nh / nkv;
+        let c_rep = nh / ckv;
+        let kv_dim = nkv * hd;
+        let inv_sqrt_hd = 1.0 / (hd as f32).sqrt();
+        let cur_t = step + 1;
+        let s_len = cross.src_len;
+        let (cos, sin) = self.rope.get(step);
+        let (Some(emb_in), Some(emb_out), Some(tok_q4)) = (
+            self.emb_in_proj.as_dense(),
+            self.emb_out_proj.as_dense(),
+            self.token_emb.as_q4(),
+        ) else {
+            return;
+        };
+        let g_emb = tok_q4.group;
+        let ng_emb = de / g_emb;
+        let n_lm_chunks = tok_q4.lm_n_chunks();
+        let np_dm = dm.div_ceil(8);
+        let np_kv = kv_dim.div_ceil(8);
+        let total_np_qkv = np_dm + 2 * np_kv;
+        let r_dim_cap = self.cfg.lora_rank.max(1);
+
+        // Pre-step: token lookup + FP16 conversion + SelfKV capacity check (zero heap!).
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if prof::enabled() {
+            prof::C.dec_steps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let tp_emb0 = prof::mark();
+        for b in 0..bsz {
+            self.token_emb.lookup_row(cur_toks[b] as usize, &mut sc.emb_rows[b * de..(b + 1) * de]);
+            self_kvs[b].ensure_cap(cur_t);
+        }
+        f32_slice_to_f16(&sc.emb_rows[..bsz * de], &mut sc.emb_f16[..bsz * de]);
+
+        #[derive(Clone, Copy)]
+        struct Ptr<T>(*mut T);
+        unsafe impl<T> Send for Ptr<T> {}
+        unsafe impl<T> Sync for Ptr<T> {}
+        impl<T> Ptr<T> {
+            #[inline(always)]
+            fn p(&self) -> *mut T { self.0 }
+        }
+
+        struct StackKvPtrs {
+            k: [*mut u16; 8],
+            v: [*mut u16; 8],
+            cap: [usize; 8],
+        }
+        unsafe impl Send for StackKvPtrs {}
+        unsafe impl Sync for StackKvPtrs {}
+        impl StackKvPtrs {
+            #[inline(always)]
+            fn k_ptr(&self, b: usize) -> *mut u16 { self.k[b] }
+            #[inline(always)]
+            fn v_ptr(&self, b: usize) -> *mut u16 { self.v[b] }
+            #[inline(always)]
+            fn cap(&self, b: usize) -> usize { self.cap[b] }
+        }
+        let mut kvp = StackKvPtrs {
+            k: [core::ptr::null_mut(); 8],
+            v: [core::ptr::null_mut(); 8],
+            cap: [0; 8],
+        };
+        for b in 0..bsz {
+            kvp.k[b] = self_kvs[b].k.as_mut_ptr();
+            kvp.v[b] = self_kvs[b].v.as_mut_ptr();
+            kvp.cap[b] = self_kvs[b].cap_steps;
+        }
+
+        let emb_f16_ref = &sc.emb_f16[..bsz * de];
+        let x_p = Ptr(sc.x.as_mut_ptr());
+        let h_p = Ptr(sc.h.as_mut_ptr());
+        let hf16_p = Ptr(sc.h_f16.as_mut_ptr());
+        let q_p = Ptr(sc.q.as_mut_ptr());
+        let k_p = Ptr(sc.k.as_mut_ptr());
+        let v_p = Ptr(sc.v.as_mut_ptr());
+        let proj_p = Ptr(sc.proj_out.as_mut_ptr());
+        let lora_p = Ptr(sc.lora_r.as_mut_ptr());
+        let embh_p = Ptr(sc.emb_h.as_mut_ptr());
+        let a1q_p = Ptr(sc.act1_q.as_mut_ptr());
+        let a1s_p = Ptr(sc.act1_sa.as_mut_ptr());
+        let a2q_p = Ptr(sc.act2_q.as_mut_ptr());
+        let a2s_p = Ptr(sc.act2_sa.as_mut_ptr());
+        let stats_p = Ptr(stats_out.map_or(core::ptr::null_mut(), |s| s.as_mut_ptr()));
+        let bests_p = Ptr(bests_out.map_or(core::ptr::null_mut(), |s| s.as_mut_ptr()));
+        let want_topk = !stats_p.p().is_null();
+
+        let team_cap = par::threads().min(16);
+        let n_layers = self.cfg.dec_layers;
+        let first_layer = if 0 < self.cfg.shared_dec { &core.dec_layers[0] } else { &self.priv_layers[0] };
+        let first_n1: &[f32] = if 0 < self.cfg.shared_dec { &self.lang_norms[0][0] } else { first_layer.norm1.as_deref().unwrap_or(&self.final_norm) };
+        let first_g_sa = first_layer.sa_q.group_size();
+        let first_ng_sa = dm / first_g_sa;
+        let n_emb_out_grps = de / g_emb;
+        // 128B-padded per-thread (packed: 1 single cache line per thread when `max_q_per_t * bsz <= 32`)
+        // or per-quad partial sum-of-squares -> 100% bit-identical fixed `0..n_quads` reduction across 1/2/4/6/8T,
+        // ZERO stack memset (`MaybeUninit`), ZERO false sharing, and 3.3–5x fewer cross-core cache-line snoops!
+        let use_quad_ss = dm % 32 == 0 && dm <= 1024 && bsz <= 8 && np_dm >= 4 * team_cap;
+        let n_quads = dm / 32;
+        #[repr(align(128))]
+        #[allow(dead_code)]
+        struct QuadSs([[f32; 32]; 32]);
+        let mut quad_ss = core::mem::MaybeUninit::<QuadSs>::uninit();
+        let qss_p = Ptr(quad_ss.as_mut_ptr() as *mut f32);
+
+        par::run_team(team_cap, &|tid, actual, bar| {
+            let mut phase = 0u64;
+            let (b0, b1) = split_range(bsz, tid, actual);
+            let mut stack_pack = [0i8; 4096];
+            let mut stack_sa = [0.0f32; 128];
+            let mut stack_hf16 = [0u16; 4096];
+            let packed_qss = use_quad_ss && actual <= 32 && n_quads.div_ceil(actual) * bsz <= 32;
+            // On >= 4 threads, normalize+quantize the tiny 2.5 KiB activation buffer directly into each thread's
+            // private L1 stack right after `bar.sync` #1 -> ELIMINATES 15 barriers/step (4,110/article!) & all `a1q` snoops!
+            let local_norm = use_quad_ss && actual >= 4 && bsz * dm <= stack_pack.len() && bsz * (dm / 16) <= stack_sa.len();
+            let mut have_local_a1 = false;
+            let mut have_local_hf16 = false;
+
+            // Helper: store quad `q` (offset `lq = q - q0`) for beam `b` into 1 thread-local cache line when `packed_qss`.
+            macro_rules! write_quad_ss {
+                ($q:expr, $lq:expr, $b:expr, $val:expr) => {
+                    let slot = if packed_qss { tid * 32 + $lq * bsz + $b } else { $q * 32 + $b };
+                    unsafe { *qss_p.p().add(slot) = $val; }
+                };
+            }
+
+            // Helper: sum `quad_ss` in exact fixed `q = 0..n_quads` order -> bit-identical `inv_rms[0..bsz]` across 1/2/4/6/8T!
+            macro_rules! reduce_quad_ss {
+                ($inv_rms:ident) => {
+                    let mut $inv_rms = [0.0f32; 8];
+                    if packed_qss {
+                        for b in 0..bsz {
+                            let mut ss = 0.0f32;
+                            for t in 0..actual {
+                                let (tq0, tq1) = split_range(n_quads, t, actual);
+                                let base = t * 32 + b;
+                                for lq in 0..(tq1 - tq0) {
+                                    ss += unsafe { *qss_p.p().add(base + lq * bsz) };
+                                }
+                            }
+                            $inv_rms[b] = 1.0 / (ss / (dm as f32) + NORM_EPS).sqrt();
+                        }
+                    } else {
+                        for b in 0..bsz {
+                            let mut ss = 0.0f32;
+                            for q in 0..n_quads {
+                                ss += unsafe { *qss_p.p().add(q * 32 + b) };
+                            }
+                            $inv_rms[b] = 1.0 / (ss / (dm as f32) + NORM_EPS).sqrt();
+                        }
+                    }
+                };
+            }
+
+            // Helper: sum fixed-order `quad_ss` -> bit-identical `inv_rms[0..bsz]`, then all `actual` threads
+            // normalize + quantize disjoint groups `g0..g1` straight into pre-packed (or unpacked) `act1`!
+            macro_rules! norm_quant_from_quad_ss {
+                ($norm_w:expr, $g_sz:expr, $ng_sz:expr) => {
+                    reduce_quad_ss!(inv_rms);
+                    let (ng0, ng1) = split_range($ng_sz, tid, actual);
+                    if ng0 < ng1 {
+                        let c0 = ng0 * $g_sz;
+                        let len = (ng1 - ng0) * $g_sz;
+                        let w_sl = &$norm_w[c0..c0 + len];
+                        if use_i8mm_packed(bsz, dm, $g_sz) {
+                            let pairs = bsz / 2;
+                            for p in 0..pairs {
+                                let r0 = p * 2;
+                                unsafe {
+                                    let x0 = core::slice::from_raw_parts(x_p.p().add(r0 * dm + c0), len);
+                                    let x1 = core::slice::from_raw_parts(x_p.p().add((r0 + 1) * dm + c0), len);
+                                    let qp = core::slice::from_raw_parts_mut(a1q_p.p().add(r0 * dm + 2 * c0), 2 * len);
+                                    let s0 = core::slice::from_raw_parts_mut(a1s_p.p().add(r0 * $ng_sz + ng0), ng1 - ng0);
+                                    let s1 = core::slice::from_raw_parts_mut(a1s_p.p().add((r0 + 1) * $ng_sz + ng0), ng1 - ng0);
+                                    norm_quantize_group_pair_packed(x0, inv_rms[r0], x1, inv_rms[r0 + 1], w_sl, $g_sz, qp, s0, s1);
+                                }
+                            }
+                            if bsz & 1 != 0 {
+                                let r = bsz - 1;
+                                unsafe {
+                                    let xr = core::slice::from_raw_parts(x_p.p().add(r * dm + c0), len);
+                                    let qr = core::slice::from_raw_parts_mut(a1q_p.p().add(r * dm + c0), len);
+                                    let sr = core::slice::from_raw_parts_mut(a1s_p.p().add(r * $ng_sz + ng0), ng1 - ng0);
+                                    norm_quantize_group_row(xr, inv_rms[r], w_sl, $g_sz, qr, sr);
+                                }
+                            }
+                        } else {
+                            for b in 0..bsz {
+                                unsafe {
+                                    let xb = core::slice::from_raw_parts(x_p.p().add(b * dm + c0), len);
+                                    let qr = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm + c0), len);
+                                    let sr = core::slice::from_raw_parts_mut(a1s_p.p().add(b * $ng_sz + ng0), ng1 - ng0);
+                                    norm_quantize_group_row(xb, inv_rms[b], w_sl, $g_sz, qr, sr);
+                                }
+                            }
+                        }
+                    }
+                };
+            }
+
+            // Helper: normalize + quantize ALL `0..dm` of `x` straight into THIS thread's private L1 `stack_pack`/`stack_sa`
+            // (zero second `bar.sync`, zero cross-core cache-line bouncing, 100% bit-identical across 1/2/4/6/8T!).
+            macro_rules! norm_quant_local {
+                ($norm_w:expr, $g_sz:expr, $ng_sz:expr) => {{
+                    reduce_quad_ss!(inv_rms);
+                    let qp_all = &mut stack_pack[..bsz * dm];
+                    norm_quant_all_local(x_p.p(), bsz, dm, &inv_rms, $norm_w, $g_sz, qp_all, &mut stack_sa[..bsz * $ng_sz]);
+                }};
+            }
+
+            // --- Phase 0: emb_in_proj + scale + ctrl + quad_ss + Layer-0 pre-packed RMSNorm+Quantize ---
+            if use_quad_ss {
+                let (q0, q1) = split_range(n_quads, tid, actual);
+                if q0 < q1 {
+                    let j0 = q0 * 32;
+                    let j1 = q1 * 32;
+                    let x_all = unsafe { core::slice::from_raw_parts_mut(x_p.p(), bsz * dm) };
+                    emb_in.gemm_f16_col_range(emb_f16_ref, bsz, j0, j1, x_all);
+                    for q in q0..q1 {
+                        let qc = q * 32;
+                        let lq = q - q0;
+                        for b in 0..bsz {
+                            let val = unsafe {
+                                let xq = core::slice::from_raw_parts_mut(x_p.p().add(b * dm + qc), 32);
+                                for v in xq.iter_mut() {
+                                    *v *= self.emb_scale;
+                                }
+                                if let Some(cv) = ctrl_vec {
+                                    add_inplace(xq, &cv[qc..qc + 32]);
+                                }
+                                sum_sq_f32(xq)
+                            };
+                            write_quad_ss!(q, lq, b, val);
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if local_norm {
+                    norm_quant_local!(first_n1, first_g_sa, first_ng_sa);
+                    have_local_a1 = true;
+                } else {
+                    norm_quant_from_quad_ss!(first_n1, first_g_sa, first_ng_sa);
+                    bar.sync(tid, &mut phase);
+                }
+            } else {
+                let n_emb_in_quads = dm / 4;
+                let (q0, q1) = split_range(n_emb_in_quads, tid, actual);
+                let j0 = q0 * 4;
+                let j1 = if tid + 1 == actual { dm } else { q1 * 4 };
+                let x_all = unsafe { core::slice::from_raw_parts_mut(x_p.p(), bsz * dm) };
+                emb_in.gemm_f16_col_range(emb_f16_ref, bsz, j0, j1, x_all);
+                bar.sync(tid, &mut phase);
+                for b in b0..b1 {
+                    let xb = unsafe { core::slice::from_raw_parts_mut(x_p.p().add(b * dm), dm) };
+                    for v in xb.iter_mut() {
+                        *v *= self.emb_scale;
+                    }
+                    if let Some(cv) = ctrl_vec {
+                        add_inplace(xb, cv);
+                    }
+                    let qr = unsafe { core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm), dm) };
+                    let sr = unsafe { core::slice::from_raw_parts_mut(a1s_p.p().add(b * first_ng_sa), first_ng_sa) };
+                    rms_norm_and_quantize_row(xb, first_n1, NORM_EPS, first_g_sa, qr, sr);
+                }
+                bar.sync(tid, &mut phase);
+            }
+            if tid == 0 {
+                prof::add(&prof::C.dec_emb, tp_emb0);
+            }
+
+            // --- All 6 Decoder Layers in Lockstep (ZERO pool exits!) ---
+            for li in 0..n_layers {
+                let is_shared = li < self.cfg.shared_dec;
+                let layer = if is_shared { &core.dec_layers[li] } else { &self.priv_layers[li - self.cfg.shared_dec] };
+                let n2: &[f32] = if is_shared { &self.lang_norms[li][1] } else { layer.norm2.as_deref().unwrap_or(&self.final_norm) };
+                let n3: &[f32] = if is_shared { &self.lang_norms[li][2] } else { layer.norm3.as_deref().unwrap_or(&self.final_norm) };
+                let g_sa = layer.sa_q.group_size();
+                let ng_sa = dm / g_sa;
+                let g_sao = layer.sa_o.group_size();
+                let ng_sao = dm / g_sao;
+                let g_caq = layer.ca_q.group_size();
+                let ng_caq = dm / g_caq;
+                let g_cao = layer.ca_o.group_size();
+                let ng_cao = dm / g_cao;
+                let w_gate = &layer.w_gate;
+                let g_ffn = w_gate.group_size();
+                let ng_ffn = dm / g_ffn;
+                let g_dn = layer.w_down.group_size();
+                let ng_dn = dff / g_dn;
+
+                // 1. sa_qkv (128B cache-line-aligned static panel split across Q+K+V, ZERO-vzip pre-packed!)
+                let tp = if tid == 0 { prof::mark() } else { None };
+                {
+                    let (p0, p1) = split_aligned_panels(total_np_qkv, tid, actual);
+                    let qs = unsafe { core::slice::from_raw_parts_mut(q_p.p(), bsz * dm) };
+                    let ks = unsafe { core::slice::from_raw_parts_mut(k_p.p(), bsz * kv_dim) };
+                    let vs = unsafe { core::slice::from_raw_parts_mut(v_p.p(), bsz * kv_dim) };
+                    if have_local_a1 {
+                        let packed = unsafe { core::slice::from_raw_parts(stack_pack.as_ptr() as *const i8, bsz * dm) };
+                        gemm_qkv_panel_range(&layer.sa_q, &layer.sa_k, &layer.sa_v, packed, &stack_sa[..bsz * ng_sa], bsz, p0, p1, qs, ks, vs);
+                        have_local_a1 = false;
+                    } else {
+                        let a1q_raw = unsafe { core::slice::from_raw_parts(a1q_p.p(), bsz * dm) };
+                        let a1s = unsafe { core::slice::from_raw_parts(a1s_p.p(), bsz * ng_sa) };
+                        // After shared-layer DepthLoRA, ctrl_layer_vecs (li > 0 only!), or non-quad fallback, `a1q` is unpacked -> pack 2.5 KiB into L1 in ~20 ns!
+                        let need_pack = use_i8mm_packed(bsz, dm, g_sa)
+                            && (!use_quad_ss || (li > 0 && (ctrl_layer_vecs.is_some() || (li - 1) < self.cfg.shared_dec)));
+                        if need_pack {
+                            let mut heap_pack: Vec<i8> = Vec::new();
+                            let packed: &mut [i8] = if bsz * dm <= stack_pack.len() {
+                                &mut stack_pack[..bsz * dm]
+                            } else {
+                                heap_pack.resize(bsz * dm, 0);
+                                &mut heap_pack
+                            };
+                            pack_rows_i8mm(a1q_raw, bsz, dm, packed);
+                            gemm_qkv_panel_range(&layer.sa_q, &layer.sa_k, &layer.sa_v, packed, a1s, bsz, p0, p1, qs, ks, vs);
+                        } else {
+                            gemm_qkv_panel_range(&layer.sa_q, &layer.sa_k, &layer.sa_v, a1q_raw, a1s, bsz, p0, p1, qs, ks, vs);
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if tid == 0 {
+                    prof::add(&prof::C.dec_sa_qkv, tp);
+                }
+
+                // 2. sa_attn: QK-Norm + RoPE + SelfKV write + GQA-2 FHM attn + DIRECT quantize into act1!
+                let tp = if tid == 0 { prof::mark() } else { None };
+                {
+                    let n_groups = bsz * nkv;
+                    let (g0, g1) = split_range(n_groups, tid, actual);
+                    let q_norm_ref = layer.sa_q_norm.as_deref();
+                    let k_norm_ref = layer.sa_k_norm.as_deref();
+                    let s_per_hd = hd / g_sao;
+                    let mut o0_buf = [0.0f32; 128];
+                    let mut o1_buf = [0.0f32; 128];
+                    for g_idx in g0..g1 {
+                        let b = g_idx / nkv;
+                        let kvh = g_idx % nkv;
+                        let cap = kvp.cap(b);
+                        let kv_base = (li * nkv + kvh) * cap * hd;
+                        let step_off = kv_base + step * hd;
+                        let (sk, sv) = unsafe {
+                            let k_cur = core::slice::from_raw_parts(k_p.p().add(b * kv_dim + kvh * hd), hd);
+                            let v_cur = core::slice::from_raw_parts(v_p.p().add(b * kv_dim + kvh * hd), hd);
+                            let sk_dst = core::slice::from_raw_parts_mut(kvp.k_ptr(b).add(step_off), hd);
+                            let sv_dst = core::slice::from_raw_parts_mut(kvp.v_ptr(b).add(step_off), hd);
+                            rms_norm_rope_to_f16(k_cur, k_norm_ref, NORM_EPS, cos, sin, sk_dst);
+                            f32_slice_to_f16(v_cur, sv_dst);
+                            (
+                                core::slice::from_raw_parts(kvp.k_ptr(b).add(kv_base), cur_t * hd),
+                                core::slice::from_raw_parts(kvp.v_ptr(b).add(kv_base), cur_t * hd),
+                            )
+                        };
+                        let h0 = kvh * n_rep;
+                        if n_rep == 2 {
+                            let (q0, q1) = unsafe {
+                                let qp = q_p.p().add(b * dm + h0 * hd);
+                                let q0 = core::slice::from_raw_parts_mut(qp, hd);
+                                let q1 = core::slice::from_raw_parts_mut(qp.add(hd), hd);
+                                if let Some(qn) = q_norm_ref {
+                                    rms_norm_rope_inplace(q0, qn, NORM_EPS, cos, sin);
+                                    rms_norm_rope_inplace(q1, qn, NORM_EPS, cos, sin);
+                                } else {
+                                    apply_rope_inplace(q0, cos, sin);
+                                    apply_rope_inplace(q1, cos, sin);
+                                }
+                                (&*q0, &*q1)
+                            };
+                            attn_gqa2_f16(q0, q1, sk, sv, cur_t, hd, inv_sqrt_hd, &mut o0_buf[..hd], &mut o1_buf[..hd]);
+                            unsafe {
+                                let qd0 = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm + h0 * hd), hd);
+                                let sd0 = core::slice::from_raw_parts_mut(a1s_p.p().add(b * ng_sao + h0 * s_per_hd), s_per_hd);
+                                quantize_row(&o0_buf[..hd], g_sao, qd0, sd0);
+                                let qd1 = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm + (h0 + 1) * hd), hd);
+                                let sd1 = core::slice::from_raw_parts_mut(a1s_p.p().add(b * ng_sao + (h0 + 1) * s_per_hd), s_per_hd);
+                                quantize_row(&o1_buf[..hd], g_sao, qd1, sd1);
+                            }
+                        } else {
+                            let mut stack_s = [0.0f32; 512];
+                            let mut heap_s: Vec<f32> = Vec::new();
+                            let scores: &mut [f32] = if cur_t <= 512 {
+                                &mut stack_s[..cur_t]
+                            } else {
+                                heap_s.resize(cur_t, 0.0);
+                                &mut heap_s
+                            };
+                            for h_sub in 0..n_rep {
+                                let head = h0 + h_sub;
+                                let qh = unsafe {
+                                    let qh = core::slice::from_raw_parts_mut(q_p.p().add(b * dm + head * hd), hd);
+                                    if let Some(qn) = q_norm_ref {
+                                        rms_norm_inplace(qh, qn, NORM_EPS);
+                                    }
+                                    apply_rope_inplace(qh, cos, sin);
+                                    &*qh
+                                };
+                                attn_scores_f16(qh, sk, cur_t, hd, inv_sqrt_hd, scores);
+                                softmax_inplace(scores);
+                                attn_weighted_sum_f16(scores, sv, cur_t, hd, &mut o0_buf[..hd]);
+                                unsafe {
+                                    let qd = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm + head * hd), hd);
+                                    let sd = core::slice::from_raw_parts_mut(a1s_p.p().add(b * ng_sao + head * s_per_hd), s_per_hd);
+                                    quantize_row(&o0_buf[..hd], g_sao, qd, sd);
+                                }
+                            }
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if tid == 0 {
+                    prof::add(&prof::C.dec_sa_attn, tp);
+                }
+
+                // 3. sa_o -> in-L1 128B-aligned residual add + quad_ss -> ALL-thread pre-packed norm+quant(n2)!
+                let tp = if tid == 0 { prof::mark() } else { None };
+                {
+                    let (jp0, jp1) = split_aligned_panels(np_dm, tid, actual);
+                    if jp0 < jp1 {
+                        let a1q_raw = unsafe { core::slice::from_raw_parts(a1q_p.p(), bsz * dm) };
+                        let a1s = unsafe { core::slice::from_raw_parts(a1s_p.p(), bsz * ng_sao) };
+                        let po = unsafe { core::slice::from_raw_parts_mut(proj_p.p(), bsz * dm) };
+                        if use_i8mm_packed(bsz, dm, g_sao) {
+                            let mut heap_pack: Vec<i8> = Vec::new();
+                            let packed: &mut [i8] = if bsz * dm <= stack_pack.len() {
+                                &mut stack_pack[..bsz * dm]
+                            } else {
+                                heap_pack.resize(bsz * dm, 0);
+                                &mut heap_pack
+                            };
+                            pack_rows_i8mm(a1q_raw, bsz, dm, packed);
+                            layer.sa_o.block_int_range(packed, a1s, bsz, jp0, jp1, po);
+                        } else {
+                            layer.sa_o.block_int_range(a1q_raw, a1s, bsz, jp0, jp1, po);
+                        }
+                        if use_quad_ss && jp0 % 4 == 0 && jp1 % 4 == 0 {
+                            let q0 = jp0 / 4;
+                            let q1 = jp1 / 4;
+                            for q in q0..q1 {
+                                let qc = q * 32;
+                                let lq = q - q0;
+                                for b in 0..bsz {
+                                    let val = unsafe {
+                                        let xb = core::slice::from_raw_parts_mut(x_p.p().add(b * dm + qc), 32);
+                                        let pb = core::slice::from_raw_parts(proj_p.p().add(b * dm + qc), 32);
+                                        add_and_sum_sq_f32(xb, pb)
+                                    };
+                                    write_quad_ss!(q, lq, b, val);
+                                }
+                            }
+                        } else {
+                            let j0 = jp0 * 8;
+                            let j1 = (jp1 * 8).min(dm);
+                            for b in 0..bsz {
+                                unsafe {
+                                    let xb = core::slice::from_raw_parts_mut(x_p.p().add(b * dm + j0), j1 - j0);
+                                    let pb = core::slice::from_raw_parts(proj_p.p().add(b * dm + j0), j1 - j0);
+                                    add_inplace(xb, pb);
+                                }
+                            }
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if !local_norm {
+                    if use_quad_ss {
+                        norm_quant_from_quad_ss!(n2, g_caq, ng_caq);
+                    } else {
+                        for b in b0..b1 {
+                            unsafe {
+                                let xb = core::slice::from_raw_parts(x_p.p().add(b * dm), dm);
+                                let qr = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm), dm);
+                                let sr = core::slice::from_raw_parts_mut(a1s_p.p().add(b * ng_caq), ng_caq);
+                                rms_norm_and_quantize_row(xb, n2, NORM_EPS, g_caq, qr, sr);
+                            }
+                        }
+                    }
+                    bar.sync(tid, &mut phase);
+                }
+                if tid == 0 {
+                    prof::add(&prof::C.dec_sa_o, tp);
+                }
+
+                // 4. ca_q -> q (L1-local norm+quant with ZERO barrier #2 when `local_norm`!)
+                let tp = if tid == 0 { prof::mark() } else { None };
+                {
+                    let (jp0, jp1) = split_aligned_panels(np_dm, tid, actual);
+                    let qs = unsafe { core::slice::from_raw_parts_mut(q_p.p(), bsz * dm) };
+                    if local_norm {
+                        norm_quant_local!(n2, g_caq, ng_caq);
+                        let packed = unsafe { core::slice::from_raw_parts(stack_pack.as_ptr() as *const i8, bsz * dm) };
+                        layer.ca_q.block_int_range(packed, &stack_sa[..bsz * ng_caq], bsz, jp0, jp1, qs);
+                    } else {
+                        let a1q_raw = unsafe { core::slice::from_raw_parts(a1q_p.p(), bsz * dm) };
+                        let a1s = unsafe { core::slice::from_raw_parts(a1s_p.p(), bsz * ng_caq) };
+                        if !use_quad_ss && use_i8mm_packed(bsz, dm, g_caq) {
+                            let mut heap_pack = vec![0i8; bsz * dm];
+                            pack_rows_i8mm(a1q_raw, bsz, dm, &mut heap_pack);
+                            layer.ca_q.block_int_range(&heap_pack, a1s, bsz, jp0, jp1, qs);
+                        } else {
+                            layer.ca_q.block_int_range(a1q_raw, a1s, bsz, jp0, jp1, qs);
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if tid == 0 {
+                    prof::add(&prof::C.dec_ca_q, tp);
+                }
+
+                // 5. PARALLEL ca_q_norm + Cross-Attention + DIRECT pre-packed quantize into act1!
+                let tp = if tid == 0 { prof::mark() } else { None };
+                let ca_prepacked = bsz == 4 && hd == 64 && use_i8mm_packed(bsz, dm, g_cao);
+                {
+                    let ck_layer = &cross.k[li];
+                    let cv_layer = &cross.v[li];
+                    let qn_ref = layer.ca_q_norm.as_deref();
+                    let s_per_hd = hd / g_cao;
+                    if bsz == 4 && hd == 64 && actual >= 6 && s_len >= 64 {
+                        let (t0, t1) = split_range(nh * 2, tid, actual);
+                        let mut o0 = [0.0f32; 64];
+                        let mut o1 = [0.0f32; 64];
+                        for task in t0..t1 {
+                            let head = task / 2;
+                            let b_base = (task % 2) * 2;
+                            let h_off = head * 64;
+                            let kvh = head / c_rep;
+                            let kh_base = kvh * s_len * 64;
+                            let ck = &ck_layer[kh_base..kh_base + s_len * 64];
+                            let cv = &cv_layer[kh_base..kh_base + s_len * 64];
+                            let (q0, q1) = unsafe {
+                                let p = q_p.p();
+                                let s0 = core::slice::from_raw_parts_mut(p.add(b_base * dm + h_off), 64);
+                                let s1 = core::slice::from_raw_parts_mut(p.add((b_base + 1) * dm + h_off), 64);
+                                if let Some(qn) = qn_ref {
+                                    rms_norm_inplace(s0, qn, NORM_EPS);
+                                    rms_norm_inplace(s1, qn, NORM_EPS);
+                                }
+                                (&*s0, &*s1)
+                            };
+                            attn_gqa2_f16(q0, q1, ck, cv, s_len, 64, inv_sqrt_hd, &mut o0, &mut o1);
+                            unsafe {
+                                let sd0 = core::slice::from_raw_parts_mut(a1s_p.p().add(b_base * ng_cao + head * s_per_hd), s_per_hd);
+                                let sd1 = core::slice::from_raw_parts_mut(a1s_p.p().add((b_base + 1) * ng_cao + head * s_per_hd), s_per_hd);
+                                if ca_prepacked {
+                                    let qp = core::slice::from_raw_parts_mut(a1q_p.p().add(b_base * dm + 2 * h_off), 128);
+                                    quantize_row_pair_packed(&o0, &o1, g_cao, qp, sd0, sd1);
+                                } else {
+                                    let qd0 = core::slice::from_raw_parts_mut(a1q_p.p().add(b_base * dm + h_off), 64);
+                                    let qd1 = core::slice::from_raw_parts_mut(a1q_p.p().add((b_base + 1) * dm + h_off), 64);
+                                    quantize_row(&o0, g_cao, qd0, sd0);
+                                    quantize_row(&o1, g_cao, qd1, sd1);
+                                }
+                            }
+                        }
+                    } else if bsz == 4 && hd == 64 {
+                        let (h0, h1) = split_range(nh, tid, actual);
+                        let mut o0 = [0.0f32; 64];
+                        let mut o1 = [0.0f32; 64];
+                        let mut o2 = [0.0f32; 64];
+                        let mut o3 = [0.0f32; 64];
+                        for head in h0..h1 {
+                            let h_off = head * 64;
+                            let kvh = head / c_rep;
+                            let kh_base = kvh * s_len * 64;
+                            let ck = &ck_layer[kh_base..kh_base + s_len * 64];
+                            let cv = &cv_layer[kh_base..kh_base + s_len * 64];
+                            let (q0, q1, q2, q3) = unsafe {
+                                let p = q_p.p();
+                                let s0 = core::slice::from_raw_parts_mut(p.add(h_off), 64);
+                                let s1 = core::slice::from_raw_parts_mut(p.add(dm + h_off), 64);
+                                let s2 = core::slice::from_raw_parts_mut(p.add(2 * dm + h_off), 64);
+                                let s3 = core::slice::from_raw_parts_mut(p.add(3 * dm + h_off), 64);
+                                if let Some(qn) = qn_ref {
+                                    rms_norm_inplace(s0, qn, NORM_EPS);
+                                    rms_norm_inplace(s1, qn, NORM_EPS);
+                                    rms_norm_inplace(s2, qn, NORM_EPS);
+                                    rms_norm_inplace(s3, qn, NORM_EPS);
+                                }
+                                (&*s0, &*s1, &*s2, &*s3)
+                            };
+                            attn_cross_f16_batch4(q0, q1, q2, q3, ck, cv, s_len, 64, inv_sqrt_hd, &mut o0, &mut o1, &mut o2, &mut o3);
+                            if ca_prepacked {
+                                unsafe {
+                                    let qp0 = core::slice::from_raw_parts_mut(a1q_p.p().add(2 * h_off), 128);
+                                    let sd0 = core::slice::from_raw_parts_mut(a1s_p.p().add(head * s_per_hd), s_per_hd);
+                                    let sd1 = core::slice::from_raw_parts_mut(a1s_p.p().add(ng_cao + head * s_per_hd), s_per_hd);
+                                    quantize_row_pair_packed(&o0, &o1, g_cao, qp0, sd0, sd1);
+                                    let qp1 = core::slice::from_raw_parts_mut(a1q_p.p().add(2 * dm + 2 * h_off), 128);
+                                    let sd2 = core::slice::from_raw_parts_mut(a1s_p.p().add(2 * ng_cao + head * s_per_hd), s_per_hd);
+                                    let sd3 = core::slice::from_raw_parts_mut(a1s_p.p().add(3 * ng_cao + head * s_per_hd), s_per_hd);
+                                    quantize_row_pair_packed(&o2, &o3, g_cao, qp1, sd2, sd3);
+                                }
+                            } else {
+                                let outs = [&o0, &o1, &o2, &o3];
+                                for b in 0..4 {
+                                    unsafe {
+                                        let qd = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm + h_off), 64);
+                                        let sd = core::slice::from_raw_parts_mut(a1s_p.p().add(b * ng_cao + head * s_per_hd), s_per_hd);
+                                        quantize_row(outs[b], g_cao, qd, sd);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let (t0, t1) = split_range(bsz * nh, tid, actual);
+                        let mut oh = [0.0f32; 128];
+                        let mut stack_s = [0.0f32; 512];
+                        let mut heap_s: Vec<f32> = Vec::new();
+                        let scores: &mut [f32] = if s_len <= 512 {
+                            &mut stack_s[..s_len]
+                        } else {
+                            heap_s.resize(s_len, 0.0);
+                            &mut heap_s
+                        };
+                        for task in t0..t1 {
+                            let b = task / nh;
+                            let head = task % nh;
+                            let h_off = head * hd;
+                            let kvh = head / c_rep;
+                            let kh_base = kvh * s_len * hd;
+                            let ck = &ck_layer[kh_base..kh_base + s_len * hd];
+                            let cv = &cv_layer[kh_base..kh_base + s_len * hd];
+                            let qh = unsafe {
+                                let s = core::slice::from_raw_parts_mut(q_p.p().add(b * dm + h_off), hd);
+                                if let Some(qn) = qn_ref {
+                                    rms_norm_inplace(s, qn, NORM_EPS);
+                                }
+                                &*s
+                            };
+                            attn_scores_f16(qh, ck, s_len, hd, inv_sqrt_hd, scores);
+                            softmax_inplace(scores);
+                            attn_weighted_sum_f16(scores, cv, s_len, hd, &mut oh[..hd]);
+                            unsafe {
+                                let qd = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm + h_off), hd);
+                                let sd = core::slice::from_raw_parts_mut(a1s_p.p().add(b * ng_cao + head * s_per_hd), s_per_hd);
+                                quantize_row(&oh[..hd], g_cao, qd, sd);
+                            }
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if tid == 0 {
+                    prof::add(&prof::C.dec_ca_attn, tp);
+                }
+
+                // 6. ca_o -> in-L1 128B-aligned residual add + quad_ss -> ALL-thread pre-packed norm+quant(n3)!
+                let tp = if tid == 0 { prof::mark() } else { None };
+                {
+                    let (jp0, jp1) = split_aligned_panels(np_dm, tid, actual);
+                    if jp0 < jp1 {
+                        let a1q_raw = unsafe { core::slice::from_raw_parts(a1q_p.p(), bsz * dm) };
+                        let a1s = unsafe { core::slice::from_raw_parts(a1s_p.p(), bsz * ng_cao) };
+                        let po = unsafe { core::slice::from_raw_parts_mut(proj_p.p(), bsz * dm) };
+                        if !ca_prepacked && use_i8mm_packed(bsz, dm, g_cao) {
+                            let mut heap_pack: Vec<i8> = Vec::new();
+                            let packed: &mut [i8] = if bsz * dm <= stack_pack.len() {
+                                &mut stack_pack[..bsz * dm]
+                            } else {
+                                heap_pack.resize(bsz * dm, 0);
+                                &mut heap_pack
+                            };
+                            pack_rows_i8mm(a1q_raw, bsz, dm, packed);
+                            layer.ca_o.block_int_range(packed, a1s, bsz, jp0, jp1, po);
+                        } else {
+                            layer.ca_o.block_int_range(a1q_raw, a1s, bsz, jp0, jp1, po);
+                        }
+                        if use_quad_ss && jp0 % 4 == 0 && jp1 % 4 == 0 {
+                            let q0 = jp0 / 4;
+                            let q1 = jp1 / 4;
+                            for q in q0..q1 {
+                                let qc = q * 32;
+                                let lq = q - q0;
+                                for b in 0..bsz {
+                                    let val = unsafe {
+                                        let xb = core::slice::from_raw_parts_mut(x_p.p().add(b * dm + qc), 32);
+                                        let pb = core::slice::from_raw_parts(proj_p.p().add(b * dm + qc), 32);
+                                        add_and_sum_sq_f32(xb, pb)
+                                    };
+                                    write_quad_ss!(q, lq, b, val);
+                                }
+                            }
+                        } else {
+                            let j0 = jp0 * 8;
+                            let j1 = (jp1 * 8).min(dm);
+                            for b in 0..bsz {
+                                unsafe {
+                                    let xb = core::slice::from_raw_parts_mut(x_p.p().add(b * dm + j0), j1 - j0);
+                                    let pb = core::slice::from_raw_parts(proj_p.p().add(b * dm + j0), j1 - j0);
+                                    add_inplace(xb, pb);
+                                }
+                            }
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if !local_norm {
+                    if use_quad_ss {
+                        norm_quant_from_quad_ss!(n3, g_ffn, ng_ffn);
+                    } else {
+                        for b in b0..b1 {
+                            unsafe {
+                                let xb = core::slice::from_raw_parts(x_p.p().add(b * dm), dm);
+                                let qr = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm), dm);
+                                let sr = core::slice::from_raw_parts_mut(a1s_p.p().add(b * ng_ffn), ng_ffn);
+                                rms_norm_and_quantize_row(xb, n3, NORM_EPS, g_ffn, qr, sr);
+                            }
+                        }
+                    }
+                    bar.sync(tid, &mut phase);
+                }
+                if tid == 0 {
+                    prof::add(&prof::C.dec_ca_o, tp);
+                }
+
+                // 7. Fused SwiGLU + pre-packed quantize straight into act2 (L1-local norm+quant with ZERO barrier #2!)
+                let tp = if tid == 0 { prof::mark() } else { None };
+                {
+                    let (fg0, fg1) = split_range(ng_dn, tid, actual);
+                    let a2q = unsafe { core::slice::from_raw_parts_mut(a2q_p.p(), bsz * dff) };
+                    let a2s = unsafe { core::slice::from_raw_parts_mut(a2s_p.p(), bsz * ng_dn) };
+                    if local_norm {
+                        norm_quant_local!(n3, g_ffn, ng_ffn);
+                        let packed = unsafe { core::slice::from_raw_parts(stack_pack.as_ptr() as *const i8, bsz * dm) };
+                        gemm_swiglu_quantize_group_range(
+                            w_gate, &layer.w_up, packed, &stack_sa[..bsz * ng_ffn], bsz, dm, g_ffn, g_dn, fg0, fg1, a2q, a2s,
+                        );
+                    } else {
+                        let a1q_raw = unsafe { core::slice::from_raw_parts(a1q_p.p(), bsz * dm) };
+                        let a1s = unsafe { core::slice::from_raw_parts(a1s_p.p(), bsz * ng_ffn) };
+                        if !use_quad_ss && use_i8mm_packed(bsz, dm, g_ffn) {
+                            let mut heap_pack = vec![0i8; bsz * dm];
+                            pack_rows_i8mm(a1q_raw, bsz, dm, &mut heap_pack);
+                            gemm_swiglu_quantize_group_range(
+                                w_gate, &layer.w_up, &heap_pack, a1s, bsz, dm, g_ffn, g_dn, fg0, fg1, a2q, a2s,
+                            );
+                        } else {
+                            gemm_swiglu_quantize_group_range(
+                                w_gate, &layer.w_up, a1q_raw, a1s, bsz, dm, g_ffn, g_dn, fg0, fg1, a2q, a2s,
+                            );
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if tid == 0 {
+                    prof::add(&prof::C.dec_ffn_gu, tp);
+                }
+
+                // 8. w_down -> in-L1 128B-aligned residual add (+ quad_ss on private layers `li >= shared_dec` when ctrl_layer_vecs is None!)
+                let tp = if tid == 0 { prof::mark() } else { None };
+                let fuse_down_ss = !is_shared && use_quad_ss && ctrl_layer_vecs.is_none();
+                {
+                    let (jp0, jp1) = split_aligned_panels(np_dm, tid, actual);
+                    if jp0 < jp1 {
+                        let a2q = unsafe { core::slice::from_raw_parts(a2q_p.p(), bsz * dff) };
+                        let a2s = unsafe { core::slice::from_raw_parts(a2s_p.p(), bsz * ng_dn) };
+                        let po = unsafe { core::slice::from_raw_parts_mut(proj_p.p(), bsz * dm) };
+                        layer.w_down.block_int_range(a2q, a2s, bsz, jp0, jp1, po);
+                        if fuse_down_ss && jp0 % 4 == 0 && jp1 % 4 == 0 {
+                            let q0 = jp0 / 4;
+                            let q1 = jp1 / 4;
+                            for q in q0..q1 {
+                                let qc = q * 32;
+                                let lq = q - q0;
+                                for b in 0..bsz {
+                                    let val = unsafe {
+                                        let xb = core::slice::from_raw_parts_mut(x_p.p().add(b * dm + qc), 32);
+                                        let pb = core::slice::from_raw_parts(proj_p.p().add(b * dm + qc), 32);
+                                        add_and_sum_sq_f32(xb, pb)
+                                    };
+                                    write_quad_ss!(q, lq, b, val);
+                                }
+                            }
+                        } else {
+                            let j0 = jp0 * 8;
+                            let j1 = (jp1 * 8).min(dm);
+                            for b in 0..bsz {
+                                unsafe {
+                                    let xb = core::slice::from_raw_parts_mut(x_p.p().add(b * dm + j0), j1 - j0);
+                                    let pb = core::slice::from_raw_parts(proj_p.p().add(b * dm + j0), j1 - j0);
+                                    add_inplace(xb, pb);
+                                }
+                            }
+                        }
+                    }
+                }
+                bar.sync(tid, &mut phase);
+                if tid == 0 {
+                    prof::add(&prof::C.dec_ffn_dn, tp);
+                }
+
+                // 9. Parallel DepthLoRA (shared) OR L1-local pre-packed norm / final_norm+f16 (private, ZERO barrier #2!)
+                let tp = if tid == 0 { prof::mark() } else { None };
+                if fuse_down_ss {
+                    if li + 1 < n_layers {
+                        let nxt_layer = &self.priv_layers[li + 1 - self.cfg.shared_dec];
+                        let nxt_n1: &[f32] = nxt_layer.norm1.as_deref().unwrap_or(&self.final_norm);
+                        let nxt_g = nxt_layer.sa_q.group_size();
+                        let nxt_ng = dm / nxt_g;
+                        if local_norm {
+                            norm_quant_local!(nxt_n1, nxt_g, nxt_ng);
+                            have_local_a1 = true;
+                        } else {
+                            norm_quant_from_quad_ss!(nxt_n1, nxt_g, nxt_ng);
+                            bar.sync(tid, &mut phase);
+                        }
+                    } else if local_norm && bsz * dm <= stack_hf16.len() {
+                        reduce_quad_ss!(inv_rms);
+                        let hf_all = &mut stack_hf16[..bsz * dm];
+                        for b in 0..bsz {
+                            unsafe {
+                                let xb = core::slice::from_raw_parts(x_p.p().add(b * dm), dm);
+                                norm_slice_to_f16(xb, inv_rms[b], &self.final_norm[..dm], &mut hf_all[b * dm..(b + 1) * dm]);
+                            }
+                        }
+                        have_local_hf16 = true;
+                    } else {
+                        reduce_quad_ss!(inv_rms);
+                        let (q0, q1) = split_range(n_quads, tid, actual);
+                        if q0 < q1 {
+                            let c0 = q0 * 32;
+                            let len = (q1 - q0) * 32;
+                            for b in 0..bsz {
+                                unsafe {
+                                    let xb = core::slice::from_raw_parts(x_p.p().add(b * dm + c0), len);
+                                    let hf = core::slice::from_raw_parts_mut(hf16_p.p().add(b * dm + c0), len);
+                                    norm_slice_to_f16(xb, inv_rms[b], &self.final_norm[c0..c0 + len], hf);
+                                }
+                            }
+                        }
+                        bar.sync(tid, &mut phase);
+                    }
+                } else {
+                    for b in b0..b1 {
+                        unsafe {
+                            let xb = core::slice::from_raw_parts_mut(x_p.p().add(b * dm), dm);
+                            let pb = core::slice::from_raw_parts_mut(proj_p.p().add(b * dm), dm);
+                            if is_shared {
+                                let lb = core::slice::from_raw_parts_mut(lora_p.p().add(b * r_dim_cap), r_dim_cap);
+                                self.lang_loras[li].apply_row(xb, lb, pb);
+                            }
+                            if li + 1 < n_layers {
+                                if let Some(cv_l) = ctrl_layer_vecs {
+                                    add_inplace(xb, &cv_l[li * dm..(li + 1) * dm]);
+                                }
+                                let nxt_shared = li + 1 < self.cfg.shared_dec;
+                                let nxt_layer = if nxt_shared {
+                                    &core.dec_layers[li + 1]
+                                } else {
+                                    &self.priv_layers[li + 1 - self.cfg.shared_dec]
+                                };
+                                let nxt_n1: &[f32] = if nxt_shared {
+                                    &self.lang_norms[li + 1][0]
+                                } else {
+                                    nxt_layer.norm1.as_deref().unwrap_or(&self.final_norm)
+                                };
+                                let nxt_g = nxt_layer.sa_q.group_size();
+                                let nxt_ng = dm / nxt_g;
+                                let qr = core::slice::from_raw_parts_mut(a1q_p.p().add(b * dm), dm);
+                                let sr = core::slice::from_raw_parts_mut(a1s_p.p().add(b * nxt_ng), nxt_ng);
+                                rms_norm_and_quantize_row(xb, nxt_n1, NORM_EPS, nxt_g, qr, sr);
+                            } else {
+                                let hb = core::slice::from_raw_parts_mut(h_p.p().add(b * dm), dm);
+                                let hf = core::slice::from_raw_parts_mut(hf16_p.p().add(b * dm), dm);
+                                rms_norm(xb, &self.final_norm, NORM_EPS, hb);
+                                if let Some(cv_l) = ctrl_layer_vecs {
+                                    add_inplace(hb, &cv_l[(n_layers - 1) * dm..n_layers * dm]);
+                                }
+                                f32_slice_to_f16(hb, hf);
+                            }
+                        }
+                    }
+                    bar.sync(tid, &mut phase);
+                }
+                if tid == 0 {
+                    prof::add(&prof::C.dec_lora, tp);
+                }
+            }
+
+            // --- Phase Final: emb_out_proj + DIRECT pre-packed quantize into act1 + 24-chunk fused lm_head! ---
+            let tp_proj = if tid == 0 { prof::mark() } else { None };
+            {
+                let (eg0, eg1) = split_range(n_emb_out_grps, tid, actual);
+                if eg0 < eg1 {
+                    let j0 = eg0 * g_emb;
+                    let j1 = eg1 * g_emb;
+                    let len = j1 - j0;
+                    let hf_all = if have_local_hf16 {
+                        unsafe { core::slice::from_raw_parts(stack_hf16.as_ptr() as *const u16, bsz * dm) }
+                    } else {
+                        unsafe { core::slice::from_raw_parts(hf16_p.p(), bsz * dm) }
+                    };
+                    let eh_all = unsafe { core::slice::from_raw_parts_mut(embh_p.p(), bsz * de) };
+                    emb_out.gemm_f16_col_range(hf_all, bsz, j0, j1, eh_all);
+                    if use_i8mm_packed(bsz, de, g_emb) {
+                        let pairs = bsz / 2;
+                        for p in 0..pairs {
+                            let r0 = p * 2;
+                            unsafe {
+                                let s0_in = &eh_all[r0 * de + j0..r0 * de + j1];
+                                let s1_in = &eh_all[(r0 + 1) * de + j0..(r0 + 1) * de + j1];
+                                let qp = core::slice::from_raw_parts_mut(a1q_p.p().add(r0 * de + 2 * j0), 2 * len);
+                                let sd0 = core::slice::from_raw_parts_mut(a1s_p.p().add(r0 * ng_emb + eg0), eg1 - eg0);
+                                let sd1 = core::slice::from_raw_parts_mut(a1s_p.p().add((r0 + 1) * ng_emb + eg0), eg1 - eg0);
+                                quantize_row_pair_packed(s0_in, s1_in, g_emb, qp, sd0, sd1);
+                            }
+                        }
+                        if bsz & 1 != 0 {
+                            let r = bsz - 1;
+                            let slice = &eh_all[r * de + j0..r * de + j1];
+                            unsafe {
+                                let qd = core::slice::from_raw_parts_mut(a1q_p.p().add(r * de + j0), len);
+                                let sd = core::slice::from_raw_parts_mut(a1s_p.p().add(r * ng_emb + eg0), eg1 - eg0);
+                                quantize_row(slice, g_emb, qd, sd);
+                            }
+                        }
+                    } else {
+                        for b in 0..bsz {
+                            let slice = &eh_all[b * de + j0..b * de + j1];
+                            unsafe {
+                                let qd = core::slice::from_raw_parts_mut(a1q_p.p().add(b * de + j0), len);
+                                let sd = core::slice::from_raw_parts_mut(a1s_p.p().add(b * ng_emb + eg0), eg1 - eg0);
+                                quantize_row(slice, g_emb, qd, sd);
+                            }
+                        }
+                    }
+                }
+            }
+            bar.sync(tid, &mut phase);
+            if tid == 0 {
+                prof::add(&prof::C.dec_lm_proj, tp_proj);
+            }
+
+            let tp_lm = if tid == 0 { prof::mark() } else { None };
+            {
+                let (c0, c1) = split_range(n_lm_chunks, tid, actual);
+                if c0 < c1 {
+                    let a1q = unsafe { core::slice::from_raw_parts(a1q_p.p(), bsz * de) };
+                    let a1s = unsafe { core::slice::from_raw_parts(a1s_p.p(), bsz * ng_emb) };
+                    if want_topk {
+                        let st_all = unsafe { core::slice::from_raw_parts_mut(stats_p.p(), n_lm_chunks * bsz) };
+                        tok_q4.lm_head_chunk_range(a1q, a1s, bsz, c0, c1, k_top, st_all);
+                    } else {
+                        let bs_all = unsafe { core::slice::from_raw_parts_mut(bests_p.p(), n_lm_chunks) };
+                        tok_q4.lm_head_argmax_chunk_range(a1q, a1s, c0, c1, bs_all);
+                    }
+                }
+            }
+            if tid == 0 {
+                prof::add(&prof::C.dec_lm_head, tp_lm);
+            }
+        });
+    }
+
+    /// Run ONE single-beam decode step, filling `state.logits()`.
+    pub fn decode_step_logits(&self, core: &SharedCore, state: &mut DecodeState, cur_tok: u32) {
+        let step = state.step;
+        let cross = state.cross.clone();
+        let mut kvs: [&mut SelfKV; 1] = [&mut state.self_kv];
+        self.decode_batch_hidden(
+            core,
+            &cross,
+            state.ctrl_vec.as_deref(),
+            state.ctrl_layer_vecs.as_deref(),
+            step,
+            &[cur_tok],
+            &mut kvs,
+            &mut state.scratch,
+        );
+        let de = self.cfg.d_emb;
+        if state.scratch.logits.len() < self.cfg.vocab_size {
+            state.scratch.logits.resize(self.cfg.vocab_size, 0.0);
+        }
+        let tp = prof::mark();
+        self.token_emb.gemm(&state.scratch.emb_h[..de], 1, &mut state.scratch.logits[..self.cfg.vocab_size]);
+        prof::add(&prof::C.dec_lm_head, tp);
+        state.step += 1;
+    }
+
+    /// Run ONE greedy decode step and return argmax token ID (fused persistent decoder + LM-head argmax, ZERO logits buffer!).
+    pub fn decode_step(&self, core: &SharedCore, state: &mut DecodeState, cur_tok: u32) -> u32 {
+        let step = state.step;
+        let cross = state.cross.clone();
+        let mut kvs: [&mut SelfKV; 1] = [&mut state.self_kv];
+        if let Some(tok_q4) = self.token_emb.as_q4().filter(|_| self.can_use_persistent_decoder(core, 1)) {
+            let n_chunks = tok_q4.lm_n_chunks();
+            let mut bests_stack = [(f32::NEG_INFINITY, 2u32); 32];
+            let mut bests_heap: Vec<(f32, u32)> = Vec::new();
+            let bests: &mut [(f32, u32)] = if n_chunks <= bests_stack.len() {
+                &mut bests_stack[..n_chunks]
+            } else {
+                bests_heap.resize(n_chunks, (f32::NEG_INFINITY, 2u32));
+                &mut bests_heap
+            };
+            self.decode_step_persistent(
+                core,
+                &cross,
+                state.ctrl_vec.as_deref(),
+                state.ctrl_layer_vecs.as_deref(),
+                step,
+                &[cur_tok],
+                &mut kvs,
+                &mut state.scratch,
+                1,
+                None,
+                Some(bests),
+            );
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = 2u32;
+            for &(v, i) in bests.iter() {
+                if v > best_v {
+                    best_v = v;
+                    best_i = i;
+                }
+            }
+            state.step += 1;
+            return best_i;
+        }
+        self.decode_batch_hidden(
+            core,
+            &cross,
+            state.ctrl_vec.as_deref(),
+            state.ctrl_layer_vecs.as_deref(),
+            step,
+            &[cur_tok],
+            &mut kvs,
+            &mut state.scratch,
+        );
+        let de = self.cfg.d_emb;
+        let tp = prof::mark();
+        let best_id = self.token_emb.gemm_argmax_skip_pad(&state.scratch.emb_h[..de]);
+        prof::add(&prof::C.dec_lm_head, tp);
+        state.step += 1;
+        best_id
+    }
+
+    /// Greedy generation from precomputed `CrossKV` (allows caller to drop `taps` before decoding!).
+    pub fn generate_greedy_from_cross(
+        &self,
+        core: &SharedCore,
+        cross: Arc<CrossKV>,
+        max_new_tokens: usize,
+        ctrl_mask: u16,
+    ) -> Vec<u32> {
+        let max_new_tokens = max_new_tokens.min(self.cfg.max_len);
+        if cross.src_len == 0 || max_new_tokens == 0 {
+            return Vec::new();
+        }
+        let hd = self.cfg.d_model / self.cfg.n_heads;
+        let mut state = DecodeState {
+            step: 0,
+            cross,
+            self_kv: SelfKV::new(self.cfg.dec_layers, self.cfg.dec_kv_heads, hd, 64),
+            ctrl_vec: self.compute_ctrl_vec(ctrl_mask),
+            ctrl_layer_vecs: self.compute_ctrl_layer_vecs(ctrl_mask),
+            scratch: DecodeScratch::new(&self.cfg, 1, false),
+        };
+        let mut out = Vec::with_capacity(64);
+        let mut cur = BOS_ID;
+        for _ in 0..max_new_tokens {
+            let nxt = self.decode_step(core, &mut state, cur);
+            if nxt == EOS_ID {
+                break;
+            }
+            out.push(nxt);
+            cur = nxt;
+        }
+        out
+    }
+
+    /// Greedy generation returning token IDs (excluding BOS/EOS).
+    pub fn generate_greedy(
+        &self,
+        core: &SharedCore,
+        taps: &[Vec<f32>],
+        src_len: usize,
+        max_new_tokens: usize,
+        ctrl_mask: u16,
+    ) -> Vec<u32> {
+        let cross = self.precompute_cross_kv(core, taps, src_len);
+        self.generate_greedy_from_cross(core, cross, max_new_tokens, ctrl_mask)
+    }
+}
+
+struct BeamHyp {
+    kv_slot: usize,
+    toks: Vec<u32>,
+    last_tok: u32,
+    score: f32,
+    finished: bool,
+}
+
+/// Incremental batched beam-search state for live token-by-token streaming (`beam = 2..=8`).
+pub struct BeamDecodeState {
+    cross: Arc<CrossKV>,
+    ctrl_vec: Option<Vec<f32>>,
+    ctrl_layer_vecs: Option<Vec<f32>>,
+    beam_size: usize,
+    max_new_tokens: usize,
+    length_penalty: f32,
+    init_cap: usize,
+    step: usize,
+    kv_pool: Vec<Option<SelfKV>>,
+    free_slots: Vec<usize>,
+    beams: Vec<BeamHyp>,
+    scratch: DecodeScratch,
+    active_idx: Vec<usize>,
+    cur_toks: Vec<u32>,
+    cands: Vec<(f32, usize, u32)>,
+    use_cnt: Vec<usize>,
+}
+
+impl BeamDecodeState {
+    /// Return the current highest length-normalized hypothesis tokens (zero allocation).
+    pub fn best_tokens(&self) -> &[u32] {
+        let mut best_norm = f32::NEG_INFINITY;
+        let mut best: &[u32] = &[];
+        for b in &self.beams {
+            let lp = ((5.0 + b.toks.len() as f32) / 6.0).powf(self.length_penalty);
+            let ns = b.score / lp.max(1e-6);
+            if ns > best_norm {
+                best_norm = ns;
+                best = &b.toks;
+            }
+        }
+        best
+    }
+
+    pub fn into_best_tokens(self) -> Vec<u32> {
+        let mut best_norm = f32::NEG_INFINITY;
+        let mut best_toks = Vec::new();
+        for b in self.beams {
+            let lp = ((5.0 + b.toks.len() as f32) / 6.0).powf(self.length_penalty);
+            let ns = b.score / lp.max(1e-6);
+            if ns > best_norm {
+                best_norm = ns;
+                best_toks = b.toks;
+            }
+        }
+        best_toks
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.cross.src_len == 0
+            || self.step >= self.max_new_tokens
+            || self.beams.iter().all(|b| b.finished)
+    }
+}
+
+impl LangDecoder {
+    /// Initialize incremental batched beam search from precomputed `CrossKV`.
+    pub fn init_beam_from_cross(
+        &self,
+        cross: Arc<CrossKV>,
+        beam_size: usize,
+        max_new_tokens: usize,
+        length_penalty: f32,
+        ctrl_mask: u16,
+    ) -> BeamDecodeState {
+        let max_new_tokens = max_new_tokens.min(self.cfg.max_len);
+        let beam_size = beam_size.clamp(1, 8);
+        let length_penalty = if length_penalty.is_finite() { length_penalty.clamp(0.0, 5.0) } else { 0.6 };
+        let ctrl_vec = self.compute_ctrl_vec(ctrl_mask);
+        let ctrl_layer_vecs = self.compute_ctrl_layer_vecs(ctrl_mask);
+        let hd = self.cfg.d_model / self.cfg.n_heads;
+        let src_len = cross.src_len;
+        let init_cap = (src_len + 32).min(max_new_tokens.max(1)).clamp(32, 128);
+        let kv_pool: Vec<Option<SelfKV>> = (0..beam_size)
+            .map(|_| Some(SelfKV::new(self.cfg.dec_layers, self.cfg.dec_kv_heads, hd, init_cap)))
+            .collect();
+        let free_slots: Vec<usize> = (1..beam_size).rev().collect();
+        let beams = vec![BeamHyp {
+            kv_slot: 0,
+            toks: Vec::with_capacity(64),
+            last_tok: BOS_ID,
+            score: 0.0,
+            finished: src_len == 0 || max_new_tokens == 0,
+        }];
+        BeamDecodeState {
+            cross,
+            ctrl_vec,
+            ctrl_layer_vecs,
+            beam_size,
+            max_new_tokens,
+            length_penalty,
+            init_cap,
+            step: 0,
+            kv_pool,
+            free_slots,
+            beams,
+            scratch: DecodeScratch::new(&self.cfg, beam_size, false),
+            active_idx: Vec::with_capacity(beam_size),
+            cur_toks: Vec::with_capacity(beam_size),
+            cands: Vec::with_capacity(beam_size * beam_size),
+            use_cnt: vec![0; beam_size],
+        }
+    }
+
+    /// Run ONE batched beam-search decode step. Returns `true` if a step executed, `false` when complete.
+    pub fn beam_step(&self, core: &SharedCore, st: &mut BeamDecodeState) -> bool {
+        if st.is_done() {
+            return false;
+        }
+        let step = st.step;
+        let hd = self.cfg.d_model / self.cfg.n_heads;
+        let de = self.cfg.d_emb;
+        let beam_size = st.beam_size;
+
+        st.active_idx.clear();
+        st.cur_toks.clear();
+        for (i, b) in st.beams.iter().enumerate() {
+            if !b.finished {
+                st.active_idx.push(i);
+                st.cur_toks.push(b.last_tok);
+            }
+        }
+        let n_act = st.active_idx.len();
+        if n_act == 0 {
+            return false;
+        }
+
+        // Borrow the active beams' SelfKV slots disjointly (zero alloc!)
+        let mut active_kvs: Vec<SelfKV> = Vec::with_capacity(n_act);
+        for &i in &st.active_idx {
+            let slot = st.beams[i].kv_slot;
+            let kv = st.kv_pool
+                .get_mut(slot)
+                .and_then(|s| s.take())
+                .unwrap_or_else(|| SelfKV::new(self.cfg.dec_layers, self.cfg.dec_kv_heads, hd, st.init_cap));
+            active_kvs.push(kv);
+        }
+        let active_top = if let Some(tok_q4) = self.token_emb.as_q4().filter(|_| self.can_use_persistent_decoder(core, n_act)) {
+            let n_chunks = tok_q4.lm_n_chunks();
+            let mut stats_stack = [LmChunkStat::EMPTY; 96];
+            let mut stats_heap: Vec<LmChunkStat> = Vec::new();
+            let stats: &mut [LmChunkStat] = if n_chunks * n_act <= stats_stack.len() {
+                &mut stats_stack[..n_chunks * n_act]
+            } else {
+                stats_heap.resize(n_chunks * n_act, LmChunkStat::EMPTY);
+                &mut stats_heap
+            };
+            {
+                let mut kv_refs: Vec<&mut SelfKV> = active_kvs.iter_mut().collect();
+                self.decode_step_persistent(
+                    core,
+                    &st.cross,
+                    st.ctrl_vec.as_deref(),
+                    st.ctrl_layer_vecs.as_deref(),
+                    step,
+                    &st.cur_toks,
+                    &mut kv_refs,
+                    &mut st.scratch,
+                    beam_size,
+                    Some(stats),
+                    None,
+                );
+            }
+            lm_head_merge_stats(stats, n_act, n_chunks, beam_size)
+        } else {
+            {
+                let mut kv_refs: Vec<&mut SelfKV> = active_kvs.iter_mut().collect();
+                self.decode_batch_hidden(
+                    core,
+                    &st.cross,
+                    st.ctrl_vec.as_deref(),
+                    st.ctrl_layer_vecs.as_deref(),
+                    step,
+                    &st.cur_toks,
+                    &mut kv_refs,
+                    &mut st.scratch,
+                );
+            }
+            let tp_lm = prof::mark();
+            let res = self.token_emb.gemm_lse_topk(&st.scratch.emb_h[..n_act * de], n_act, beam_size);
+            prof::add(&prof::C.dec_lm_head, tp_lm);
+            res
+        };
+        for (&i, kv) in st.active_idx.iter().zip(active_kvs.into_iter()) {
+            st.kv_pool[st.beams[i].kv_slot] = Some(kv);
+        }
+
+        let tp_sel = prof::mark();
+        st.cands.clear();
+        let mut act_pos = 0usize;
+        for (bi, b) in st.beams.iter().enumerate() {
+            if b.finished {
+                st.cands.push((b.score, bi, PAD_ID));
+            } else {
+                let (lse, ref top) = active_top[act_pos];
+                act_pos += 1;
+                for &(val, tid) in top {
+                    st.cands.push((b.score + (val - lse), bi, tid));
+                }
+            }
+        }
+
+        st.cands.sort_by(|a, c| c.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
